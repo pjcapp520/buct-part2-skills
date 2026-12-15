@@ -26,6 +26,10 @@ def read_table(spec):
         finally:
             db.close()
     elif path.suffix.lower() in {".xlsx", ".xlsm"}:
+        header = pd.read_excel(path, sheet_name=spec["sheet"], header=None, nrows=1,
+                               dtype=str, keep_default_na=False)
+        if header.empty or header.iloc[0].duplicated().any() or header.iloc[0].str.strip().eq("").any():
+            raise ValueError("Excel header must be nonempty and unique")
         frame = pd.read_excel(path, sheet_name=spec["sheet"], dtype=str, keep_default_na=False)
     else:
         delim = spec.get("delimiter", "\t" if path.suffix.lower() == ".tsv" else ",")
@@ -39,12 +43,16 @@ def read_table(spec):
         raise ValueError("Empty selection or ambiguous column names")
     audit["columns"] = list(frame)
     audit["rows"] = len(frame)
+    for name in (spec.get("group"),spec.get("pair_id"),*spec.get("keys",[]),*spec.get("unique_by",[])):
+        if name:
+            missing = frame[name].astype("string").str.strip().isin(spec.get("missing_by_column",{}).get(name,[""]))
+            frame[name] = frame[name].mask(missing)
     audit["exact_duplicate_members"] = int(frame.duplicated(keep=False).sum())
     if spec.get("keys"):
         audit["repeated_key_members"] = int(frame.duplicated(spec["keys"], keep=False).sum())
     for name in spec.get("numeric", []):
         old = frame[name].astype("string").str.strip()
-        missing = old.isna() | old.isin(spec.get("missing", [""]))
+        missing = old.isna() | old.isin(spec.get("missing_by_column",{}).get(name,spec.get("missing", [""])))
         values = pd.to_numeric(old.mask(missing), errors="coerce").astype(float)
         invalid = (~missing & values.isna()) | values.isin([float("inf"), float("-inf")])
         if invalid.any():

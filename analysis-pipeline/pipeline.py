@@ -1,5 +1,8 @@
 """Execute an auditable analysis from one table and reconcile visible group counts."""
 import json
+import math
+import csv
+import hashlib
 import sys
 from pathlib import Path
 
@@ -26,7 +29,10 @@ def run(cfg, out):
     if cfg["plot"] != "distribution":
         fields.append(cfg["x"])
     keep = selection[fields].notna().all(axis=1) & selection[cfg["group"]].astype(str).str.strip().ne("")
-    selection.loc[~keep].to_csv(out / "missing-fields.csv", index=False)
+    dropped = selection.loc[~keep].copy()
+    dropped["_missing_fields"] = ["|".join(k for k in fields if selection[k].isna()[i]
+                                      or not str(selection.at[i,k]).strip()) for i in dropped.index]
+    dropped.to_csv(out / "missing-fields.csv", index=False)
     analysis = selection.loc[keep].copy()
     if analysis.empty:
         raise ValueError("No complete observations for selected fields")
@@ -35,12 +41,27 @@ def run(cfg, out):
     excluded = int((~keep).sum())
     stats["excluded_missing"] += excluded
     write_json(out / "statistics.json", stats)
-    plot = render(analysis, cfg, out, prior_missing=excluded)
+    plot = render(data, cfg, out)
     n = {k: r["n"] for k, r in stats["summaries"].items()}
     if (n != plot["n"] or sum(n.values()) + excluded != len(data)
             or plot["omitted"] != excluded or stats["excluded_missing"] != excluded):
         raise ValueError("Reconcile analysis population, plotted sample and exclusions")
-    checks = {"raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
+    with (out / "marks.csv").open(encoding="utf-8", newline="") as stream:
+        marks = list(csv.DictReader(stream))
+    ids = [int(row["source_index"]) for row in marks]
+    if sorted(ids) != sorted(analysis.index):
+        raise ValueError("Plot source rows differ from analysis")
+    means = {}
+    for k, summary in stats["summaries"].items():
+        values = [float(row[cfg["value"]]) for row in marks if row["_series"] == k]
+        means[k] = math.fsum(values) / len(values)
+        if len(values) != summary["n"] or not math.isclose(
+                means[k],summary["mean"],rel_tol=1e-10,abs_tol=1e-12):
+            raise ValueError(f"Recheck plotted data for {k}")
+    digests = {p:hashlib.sha256((out / p).read_bytes()).hexdigest()
+               for p in ("analysis.csv","marks.csv","statistics.json","missing-fields.csv")}
+    checks = {"input_sha256":audit["sha256"], "sha256":digests, "plotted_means":means,
+              "raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
               "groups": n, "export": plot}
     write_json(out / "audit.json", checks)
     lines = [f"# {cfg['ylabel']} by {cfg['group']}", "",
@@ -48,10 +69,35 @@ def run(cfg, out):
              "", "| Group | n | Mean | Sample SD | Median |", "|---|---:|---:|---:|---:|"]
     for label, s in stats["summaries"].items():
         sd = "NA" if s["sd"] is None else f"{s['sd']:.5g}"
-        lines.append(f"| {label} | {s['n']} | {s['mean']:.5g} | {sd} | {s['quartiles'][1]:.5g} |")
+        safe = label.replace("|",r"\|").replace("\n"," ")
+        lines.append(f"| {safe} | {s['n']} | {s['mean']:.5g} | {sd} | {s['quartiles'][1]:.5g} |")
     lines += ["", "![Measurements](figure.png)", (out / "caption.txt").read_text(encoding="utf-8")]
+    if stats.get("omnibus"):
+        o = stats["omnibus"]
+        if "H" in o:
+            lines += ["",f"Kruskal-Wallis H({o['df']}) = {o['H']:.5g}, p = {o['p']:.5g}."]
+        else:
+            lines += ["",o.get("reason") or f"Welch ANOVA F({o['df1']}, {o['df2']:.5g}) = {o['F']:.5g}, p = {o['p']:.5g}."]
+    if stats.get("comparisons"):
+        lines += ["","## Rank effects" if stats.get("test")=="rank" else "## Mean differences", "",
+                  f"Pointwise {stats['confidence']:.1%} intervals. Holm correction across {len(stats['comparisons'])} planned comparisons."]
     for r in stats.get("comparisons", []):
-        lines += ["", json.dumps(r, ensure_ascii=False, allow_nan=False)]
+        a,b = r["first_minus_second"]
+        label = f"- {a} − {b} ({r['method']}, n = {r['n'][0]}/{r['n'][1]})"
+        if "reason" in r:
+            lines.append(label + " unavailable, " + r["reason"] + ".")
+            continue
+        lo,hi = r["pointwise_ci"]
+        if "effect" in r:
+            lines.append(f"{label}, {r['effect']} = {r['estimate']:.5g}, percentile bootstrap CI [{lo:.5g}, {hi:.5g}], "
+                         f"p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
+            if r["degenerate_interval"]:
+                lines.append("  Degenerate resampling interval. Do not infer certainty from this sample.")
+            continue
+        lines.append(f"{label} = {r['mean_difference']:.5g} {stats.get('unit') or ''}, "
+                     f"CI [{lo:.5g}, {hi:.5g}], p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
+    lines += ["",f"Excluded {excluded} records. See missing-fields.csv for source record numbers and reasons.",
+              f"Input SHA-256 {audit['sha256']}."]
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
     print(checks)
 

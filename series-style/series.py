@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 SVG = "{http://www.w3.org/2000/svg}"
@@ -16,17 +17,50 @@ STYLE = {"fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", 
 
 def read_svg(file):
     tree = ET.parse(file)
+    ids = [e.get("id") for e in tree.iter() if e.get("id")]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate SVG identifiers")
+    refs = set()
     for element in tree.iter():
         if element.tag in (SVG+"script", SVG+"foreignObject"):
             raise ValueError("Use a static editable SVG")
         for key, value in element.attrib.items():
             if key.endswith("href") and not value.startswith(("#", "data:image/")):
                 raise ValueError("Resolve external assets into verified local vector content first")
+            if key.endswith("href") and value.startswith("#"):
+                refs.add(value[1:])
+        for value in [*element.attrib.values(), element.text if element.tag == SVG+"style" else ""]:
+            for url in re.findall(r"url\(\s*['\"]?([^'\")\s]+)",value or ""):
+                if not url.startswith("#"):
+                    raise ValueError("Resolve external style references into static SVG first")
+                refs.add(url[1:])
+    if refs - set(ids):
+        raise ValueError(f"Dangling SVG references {sorted(refs-set(ids))}")
     return tree
+
+
+def geometry(root, replaced):
+    """Fingerprint ordered nodes outside the explicitly replaced icon interiors."""
+    rows = []
+    def visit(node):
+        keep = {k:v for k,v in node.attrib.items() if k not in STYLE and k != "style"}
+        if node.tag != SVG+"rect":
+            keep.update({k:v for k,v in node.attrib.items() if k in ("rx","ry")})
+        inline = [s.strip() for s in node.get("style","").split(";")
+                  if s.strip() and s.split(":",1)[0].strip() not in STYLE]
+        rows.append([node.tag,keep,inline])
+        if node.get("id") not in replaced:
+            for child in node:
+                visit(child)
+        rows.append(None)
+    visit(root)
+    return hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest()
 
 
 def apply_style(node, style):
     for name, val in style.items():
+        if name in ("rx","ry") and node.tag != SVG+"rect":
+            raise ValueError("Do not alter ellipse radii through style")
         if name not in STYLE:
             raise ValueError(f"Unapproved style attribute {name}")
         node.set(name, str(val))
@@ -95,6 +129,15 @@ def build(plan, out):
         tree = read_svg(source)
         root = tree.getroot()
         binding = []
+        keys = [item["id"] for item in panel["bindings"]]
+        if len(keys) != len(set(keys)):
+            raise ValueError("A node may have only one role per panel")
+        replaced = {b["id"] for b in panel["bindings"] if "asset" in spec["roles"][b["role"]]}
+        fingerprint = geometry(root,replaced)
+        usage = Counter(b["role"] for b in panel["bindings"])
+        for role,n in panel.get("expected_roles",{}).items():
+            if usage[role] != n:
+                raise ValueError(f"Check count for role {role} in {name}")
         before = [s.text for s in tree.iter() if s.tag in (SVG+"text", SVG+"tspan")]
         for item in panel["bindings"]:
             matches = [s for s in root.iter() if s.get("id") == item["id"]]
@@ -105,9 +148,13 @@ def build(plan, out):
             apply_style(node, role.get("style", {}))
             record = dict(item)
             if "asset" in role:
-                if node.tag != SVG+"g" or any(c.tag in (SVG+"text",SVG+"tspan") for c in node.iter()):
+                if node.tag != SVG+"g" or any(c.tag in (SVG+"text",SVG+"tspan")
+                       or any(k.startswith("marker-") for k in c.attrib)
+                       or (c is not node and c.get("id") in keys) for c in node.iter()):
                     raise ValueError("Only replace an isolated, unlabeled icon group")
                 path = base/role["asset"]
+                if any(e.tag in (SVG+"text",SVG+"tspan") for e in read_svg(path).iter()):
+                    raise ValueError("Use a label-free symbol and bind wording separately")
                 for child in list(node):
                     node.remove(child)
                 node.append(symbol(path, item["box"], "asset-"+item["id"]))
@@ -124,10 +171,15 @@ def build(plan, out):
         if target.resolve() == source.resolve():
             raise ValueError("Choose a separate output directory")
         tree.write(target,encoding="utf-8",xml_declaration=True)
-        after = [s.text for s in read_svg(target).iter() if s.tag in (SVG+"text",SVG+"tspan")]
+        saved = read_svg(target)
+        if geometry(saved.getroot(),replaced) != fingerprint:
+            raise ValueError("Geometry outside the approved icons changed")
+        after = [s.text for s in saved.iter() if s.tag in (SVG+"text",SVG+"tspan")]
         engine = preview(target, target.with_suffix(".png"))
         records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
-                        "renderer":engine,"original_text":before,"output_text":after,"bindings":binding})
+                        "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
+                        "role_counts":dict(usage), "geometry_sha256":fingerprint,
+                        "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
     result = {"roles":spec["roles"], "panels":records}
     (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")

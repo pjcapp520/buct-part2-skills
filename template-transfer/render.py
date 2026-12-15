@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
+import itertools
+import json
 from pathlib import Path
 
 try:
@@ -17,9 +19,23 @@ def compact(s):
     return "".join(unicodedata.normalize("NFKC", s).split()).casefold()
 
 
+def overlaps(shapes):
+    items = [s for s in shapes if s.get("box") and
+             (s.get("text") or "chart" in s or "table" in s or "image_sha256" in s)]
+    for a,b in itertools.combinations(items,2):
+        x,y,w,h = a["box"]
+        l,t,u,v = b["box"]
+        area = max(0,min(x+w,l+u)-max(x,l))*max(0,min(y+h,t+v)-max(y,t))
+        if area and min(w*h,u*v)>0 and area/min(w*h,u*v)>.02:
+            yield {"ids":[a["id"],b["id"]],"fraction_of_smaller":round(area/min(w*h,u*v),4)}
+
+
 def review(folder, external=None):
     deck = folder / "presentation.pptx"
     objects = inventory(deck)
+    ledger = folder / "content-map.json"
+    if ledger.is_file() and json.loads(ledger.read_text(encoding="utf-8"))["deck_sha256"]!=objects["sha256"]:
+        raise ValueError("Slide file changed after evidence binding. Rebuild the map before rendering.")
     target = folder / "presentation.pdf"
     if external:
         if not external.is_file():
@@ -48,7 +64,12 @@ def review(folder, external=None):
             preview = folder / f"slide-{i+1:02}.png"
             page.get_pixmap(matrix=pdf.Matrix(1.6, 1.6), alpha=False).save(str(preview))
             body = page.get_text()
+            spans = [s for block in page.get_text("dict",flags=0)["blocks"]
+                     for line in block.get("lines",[]) for s in line["spans"] if s["text"].strip()]
+            tiny = [list(s["bbox"]) for s in spans if s["size"]<12]
+            bounds = [list(s["bbox"]) for s in spans if not page.rect.contains(pdf.Rect(s["bbox"]))]
             absent, outside = [], []
+            missing_cells = []
             for shape in objects["slides"][i]["objects"]:
                 if shape.get("text") and compact(shape["text"]) not in compact(body):
                     absent.append(shape["id"])
@@ -56,7 +77,15 @@ def review(folder, external=None):
                     x, y, w, h = shape["box"]
                     if min(x, y) < -.001 or max(x+w, y+h) > 1.001:
                         outside.append(shape["id"])
+                for r,row in enumerate(shape.get("table",[])):
+                    for c,cell in enumerate(row):
+                        if cell and compact(cell) not in compact(body):
+                            missing_cells.append([shape["id"],r,c])
             report["pages"].append({"page": i+1, "preview": preview.name,
+                "preview_sha256":digest(preview.read_bytes()),"verify_table_cells":missing_cells,
+                "review_overlaps":list(overlaps(objects["slides"][i]["objects"])),
+                "small_text_under_12pt":tiny,"text_outside_page":bounds,
+                "has_notes":bool(objects["slides"][i]["notes"].strip()),
                 "font_names": sorted({f[3] for f in page.get_fonts()}),
                 "verify_text_ids": absent, "off_slide_ids": outside,
                 "replacement_character": "\ufffd" in body,

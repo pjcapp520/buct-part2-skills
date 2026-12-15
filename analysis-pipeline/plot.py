@@ -8,6 +8,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 import numpy as np
+import pandas as pd
 from PIL import Image
 from source import read_table, write_json
 
@@ -21,6 +22,13 @@ def render(frame, cfg, out, prior_missing=0):
     if mode not in ("scatter", "distribution", "trend"):
         raise ValueError("Use scatter, distribution or trend")
     required = [y] + ([x] if mode != "distribution" else []) + ([group] if group else [])
+    if not pd.api.types.is_numeric_dtype(frame[y]):
+        raise ValueError("Declare the y field in numeric and verify the measurement unit")
+    if mode != "distribution" and not (pd.api.types.is_numeric_dtype(frame[x]) or
+            pd.api.types.is_datetime64_any_dtype(frame[x])):
+        raise ValueError("Provide a numeric or dated horizontal axis, not lexicographically sorted strings")
+    if not frame.index.is_unique or {"_series","_mark_x"} & set(frame):
+        raise ValueError("Need unique source indices and unambiguous mark columns")
     obs = frame.dropna(subset=required).copy()
     if group:
         obs = obs.loc[obs[group].astype(str).str.strip().ne("")].copy()
@@ -43,23 +51,30 @@ def render(frame, cfg, out, prior_missing=0):
             raise ValueError("Nonpositive observations cannot use a log axis")
         ax.set_yscale("log")
     counts = {}
+    summaries = []
+    gaps = {}
     rng = np.random.default_rng(213)
     for i, name in enumerate(levels):
         part = obs[obs["_series"] == name]
         counts[name] = len(part)
+        q1, median, q3 = np.quantile(part[y], [.25, .5, .75])
+        summaries.append({"series":name, "n":len(part), "q1":q1, "median":median, "q3":q3,
+                          "min":part[y].min(), "max":part[y].max()})
         color = PALETTE[i]
         if mode == "distribution":
             xpos = i + rng.uniform(-.18, .18, size=len(part))
             obs.loc[part.index, "_mark_x"] = xpos
             ax.scatter(xpos, part[y], s=10, marker=MARKERS[i], c=color, alpha=.62, linewidths=0)
-            q1, median, q3 = np.quantile(part[y], [.25, .5, .75])
             ax.vlines(i, q1, q3, linewidth=2, color="#202327")
             ax.hlines(median, i-.22, i+.22, linewidth=1.5, color="#202327")
         elif mode == "trend":
-            if part[x].duplicated().any():
+            path = frame if not group else frame[frame[group].astype("string").eq(name)]
+            path = path.dropna(subset=[x]).sort_values(x)
+            if path[x].duplicated().any():
                 raise ValueError("Aggregate to one point per time and series before joining")
-            part = part.sort_values(x)
-            ax.plot(part[x], part[y], marker=MARKERS[i], ms=4, color=color, label=name)
+            gaps[name] = [str(v) for v in path.loc[path[y].isna(),x]]
+            ax.plot(path[x], path[y].to_numpy(dtype=float,na_value=np.nan),
+                    marker=MARKERS[i], ms=4, color=color, label=name)
         else:
             ax.scatter(part[x], part[y], s=15, marker=MARKERS[i], c=color, alpha=.72,
                        edgecolors="none", label=name)
@@ -78,13 +93,14 @@ def render(frame, cfg, out, prior_missing=0):
     for ext in ("pdf", "svg", "png"):
         fig.savefig(out / f"figure.{ext}", dpi=cfg.get("dpi", 360), facecolor="white")
     plt.close(fig)
+    pd.DataFrame(summaries).to_csv(out / "series.csv", index=False)
     obs[required + ["_series"] + (["_mark_x"] if mode == "distribution" else [])].to_csv(
         out / "marks.csv", index=True, index_label="source_index")
     with Image.open(out / "figure.png") as im:
         im.load()
         verified = {"pixels": list(im.size), "dpi": im.info.get("dpi")}
     encoding = {"distribution": "Horizontal jitter only. Dark bars show median and interquartile range.",
-                "trend": "Lines connect ordered observations within series. No interpolation is estimated.",
+                "trend": "Lines break at recorded x values with missing responses. Unrecorded times are unknown.",
                 "scatter": "One mark per included observation. Coincident marks can overlap."}
     caption = f"{cfg['ylabel']} by {cfg['xlabel']}. {encoding[mode]} "
     caption += " ".join(f"{k} (n={n})." for k, n in counts.items())
@@ -94,7 +110,7 @@ def render(frame, cfg, out, prior_missing=0):
         caption += " Vertical axis uses a logarithmic scale."
     (out / "caption.txt").write_text(caption, encoding="utf-8")
     return {"n": counts, "omitted": omitted, "possible_clipping": bool(clipped),
-            "font": font, "matplotlib": matplotlib.__version__, **verified}
+            "missing_y_at_x": gaps, "font": font, "matplotlib": matplotlib.__version__, **verified}
 
 
 if __name__ == "__main__":

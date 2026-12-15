@@ -1,5 +1,6 @@
 """Export an organizer-provided make_figure and measure the saved artifact."""
 import importlib.util
+import hashlib
 import io
 import json
 import math
@@ -22,7 +23,9 @@ ALIASES = {"color_space":"color_mode","mode":"color_mode","resolution_dpi":"dpi"
            "min_linewidth_pt":"min_line_width_pt","max_file_size_bytes":"max_bytes",
            "max_file_bytes":"max_bytes","embed_fonts":"fonts_embedded",
            "require_embedded_fonts":"fonts_embedded","vector_required":"vector",
-           "require_vector":"vector","allow_transparency":"transparency_allowed"}
+           "require_vector":"vector","allow_transparency":"transparency_allowed",
+           "minimum_dpi":"min_dpi","min_image_dpi":"min_dpi","max_size_mb":"max_file_size_mb",
+           "no_type3_fonts":"no_type3","require_no_type3":"no_type3"}
 MODES = {"gray":"L","grayscale":"L","grey":"L","greyscale":"L","l":"L",
          "rgb":"RGB","rgba":"RGBA","cmyk":"CMYK"}
 COMPRESSION = {"lzw":"tiff_lzw","tiff_lzw":"tiff_lzw","none":"raw","raw":"raw",
@@ -33,6 +36,8 @@ COMPRESSION = {"lzw":"tiff_lzw","tiff_lzw":"tiff_lzw","none":"raw","raw":"raw",
 def parse_spec(file):
     raw = json.loads(file.read_text(encoding="utf-8-sig"))
     opts = {ALIASES.get(k,k): v for k,v in raw.items()}
+    if any(opts[ALIASES.get(k,k)] != v for k,v in raw.items()):
+        raise ValueError("Contradictory requirements use the same normalized key")
     name = opts["file_name"]
     if Path(name).name != name:
         raise ValueError("Use the contract's basename for file_name")
@@ -72,6 +77,14 @@ def export(fig, dest, opts, fmt):
     if min(width,height) <= 0:
         raise ValueError("Nonpositive dimensions")
     dpi = int(opts.get("dpi",opts.get("min_dpi",300)))
+    if dpi <= 0:
+        raise ValueError("Resolution must be positive")
+    if fmt == "tiff":
+        pixels = [int(math.floor(side*dpi+.5)) for side in (width,height)]
+        if min(pixels)<1:
+            raise ValueError("Requested raster has an empty dimension")
+        width,height = [(size+1e-6)/dpi for size in pixels]
+        fig.set_dpi(dpi)
     fig.set_size_inches(width,height,forward=True)
     fig.canvas.draw()
     minimum = float(opts.get("min_line_width_pt",0))
@@ -91,6 +104,8 @@ def export(fig, dest, opts, fmt):
             fig.savefig(buf,format="png",dpi=dpi,transparent=opts.get("transparent",False))
             buf.seek(0)
             im = Image.open(buf)
+            if list(im.size)!=pixels:
+                raise ValueError("Raster canvas and requested pixel dimensions differ")
             mode = MODES[str(opts.get("color_mode","RGB")).lower()]
             if mode != "RGBA":
                 bg = Image.new("RGB",im.size,"white")
@@ -125,11 +140,31 @@ def inspect_pdf(path):
         pix = page.get_pixmap(matrix=fitz.Matrix(1.5,1.5))
         drawings = page.get_drawings()
         fonts = page.get_fonts()
+        images = []
+        for im in page.get_image_info():
+            a,b,c,d,_,_ = im["transform"]
+            w,h = math.hypot(a,b), math.hypot(c,d)
+            images.append({"pixels":[im["width"],im["height"]],"bbox":list(im["bbox"]),
+                           "color_space":im["cs-name"],
+                           "dpi_xy":[72*im["width"]/w,72*im["height"]/h] if w and h else None})
+        image_dpi = [min(i["dpi_xy"]) for i in images if i["dpi_xy"]]
+        spans = [s for b in page.get_text("dict",flags=0)["blocks"] for l in b.get("lines",[])
+                 for s in l["spans"] if s["text"].strip()]
+        escaped = [list(s["bbox"]) for s in spans if not page.rect.contains(fitz.Rect(s["bbox"]))]
+        visible_vectors = [d for d in drawings if d["type"] in ("s","fs") or
+                           (d["type"]=="f" and not d["rect"].contains(page.rect))]
+        spaces = {i["color_space"] for i in images}
+        vector_spaces = {len(d[k]) for d in drawings for k in ("color","fill") if d.get(k)}
         widths = [d["width"] for d in drawings if d.get("color") is not None and d.get("width") is not None]
         checks = {"format":"pdf" if doc.is_pdf else None,"readable":pix.width>0 and len(doc)==1,
                   "width_mm":page.rect.width*25.4/72,"height_mm":page.rect.height*25.4/72,
-                  "vector":bool(drawings),"vector_paths":len(drawings),
-                  "raster_images":len(page.get_images()), "font_names":[f[3] for f in fonts],
+                  "vector":bool(visible_vectors),"vector_paths":len(visible_vectors),
+                  "images":images,"raster_images":len(images),"font_names":[f[3] for f in fonts],
+                  "image_color_spaces":sorted(spaces,key=str),"drawing_color_components":sorted(vector_spaces),
+                  "min_dpi":min(image_dpi) if image_dpi and len(image_dpi)==len(images) else None,
+                  "no_type3":all(f[2]!="Type3" for f in fonts) if fonts else None,
+                  "min_font_size_pt":min((s["size"] for s in spans),default=None),
+                  "text_bounds_outside":escaped,"text_span_count":len(spans),
                   "font_types":[f[2] for f in fonts],
                   "fonts_embedded":all(bool(doc.extract_font(f[0])[3]) for f in fonts) if fonts else None,
                   "min_line_width_pt":min(widths) if widths else None}
@@ -173,7 +208,7 @@ def compare(key, expected, got, opts):
         return False
     if key in {"width_mm","height_mm"}:
         return math.isclose(float(got),float(expected),abs_tol=float(opts.get("tolerance_mm",.1)))
-    if key in {"min_line_width_pt","min_dpi"}:
+    if key in {"min_line_width_pt","min_dpi","min_font_size_pt"}:
         return float(got)+1e-6 >= float(expected)
     if key.startswith("max_"):
         return float(got) <= float(expected)
@@ -200,7 +235,10 @@ def run(requirements, script, out):
     metrics = {"file_name":target.name,"max_bytes":target.stat().st_size,
                "max_file_size_mb":target.stat().st_size/1_000_000}
     metrics.update({"tiff":inspect_tiff,"pdf":inspect_pdf,"eps":inspect_eps}[fmt](target))
-    metrics["min_dpi"] = metrics.get("dpi")
+    if fmt == "tiff":
+        dpi = metrics.get("dpi")
+        metrics["min_dpi"] = min(dpi) if isinstance(dpi,list) and all(dpi) else dpi
+    metrics["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
     metrics["transparency_allowed"] = metrics.get("transparent")
     checks = {}
     requests = {"format":fmt,"readable":True,**raw}
@@ -210,7 +248,8 @@ def run(requirements, script, out):
             continue
         got = metrics.get(canonical)
         passed = compare(canonical,expected,got,opts)
-        checks[key] = {"required":expected,"measured":got,"pass":bool(passed)}
+        checks[key] = {"required":expected,"measured":got,"pass":bool(passed),
+                       "status":"unmeasured" if got is None else ("pass" if passed else "fail")}
         if got is None:
             checks[key]["reason"] = "Unmeasured. Map this requirement or add a file-level test."
     report = {"file_name":target.name,"checks":checks,"all_pass":all(c["pass"] for c in checks.values()),

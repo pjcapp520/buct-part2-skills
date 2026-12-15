@@ -2,8 +2,35 @@
 import hashlib
 import json
 import sys
+import re
+from functools import lru_cache
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+
+@lru_cache(maxsize=12)
+def cmap(path, index):
+    from fontTools.ttLib import TTFont
+    with TTFont(path,fontNumber=index,lazy=True) as tt:
+        return set(tt.getBestCmap() or {})
+
+
+def wrap_lines(text, draw, font, width):
+    lines = []
+    for paragraph in text.split("\n"):
+        line = ""
+        for token in re.findall(r"[\u3400-\u9fff]|[^\s\u3400-\u9fff]+|\s+",paragraph):
+            if line and draw.textlength(line+token,font=font)>width:
+                lines.append(line)
+                line = ""
+            line += token
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def delta(a,b):
+    r,g,bl,alpha = ImageChops.difference(a,b).split()
+    return ImageChops.lighter(ImageChops.lighter(r,g),ImageChops.lighter(bl,alpha))
 
 
 def valid_box(box, size):
@@ -25,9 +52,18 @@ def layout(item, size):
     if display.replace("\n","") != label.replace("\n",""):
         raise ValueError("Only line breaks may be added to confirmed wording")
     pad = item.get("padding",2)
+    if pad < 0 or item["min_px"] < 1:
+        raise ValueError("Invalid padding or font size")
+    probe = ImageFont.truetype(item["font"],item["min_px"],index=item.get("index",0))
+    chars = cmap(probe.path,item.get("index",0))
+    missing = [f"U+{ord(c):04X}" for c in sorted(set(label)) if not c.isspace() and ord(c) not in chars]
+    if missing:
+        raise ValueError(f"Missing glyphs for {item['id']}: {missing}")
     draw = ImageDraw.Draw(Image.new("L",(1,1)))
     for pixels in range(item["max_px"],item["min_px"]-1,-1):
         font = ImageFont.truetype(item["font"],pixels,index=item.get("index",0))
+        if item.get("wrap") and "lines" not in item:
+            display = wrap_lines(label,draw,font,right-x-2*pad)
         gap = max(1,round(pixels*.16))
         a,b,c,d = draw.multiline_textbbox((0,0),display,font=font,spacing=gap,align="center")
         if c-a+2*pad <= right-x and d-b+2*pad <= bottom-y:
@@ -43,6 +79,8 @@ def compose(original, plan, out):
     allowed = Image.new("L", base.size)
     overlap = Image.new("L", base.size)
     reports = []
+    if len({i["id"] for i in spec["labels"]}) != len(spec["labels"]):
+        raise ValueError("Use a unique ID per correction")
     if tuple(spec["size"]) != base.size:
         raise ValueError("Map label boxes back to original pixels")
     for item in spec["labels"]:
@@ -57,8 +95,9 @@ def compose(original, plan, out):
             patch = ImageChops.multiply(patch,mask)
         if not patch.getbbox():
             raise ValueError("Missing erasure area")
-        if ImageChops.multiply(patch,overlap).getbbox():
-            raise ValueError("Erasure would overwrite a previously typeset label")
+        if ImageChops.multiply(patch,ImageChops.lighter(allowed,overlap)).getbbox():
+            raise ValueError("Erasure overlaps a previous correction")
+        previous = canvas.copy()
         new = layout(item, base.size)
         if item.get("background_image"):
             fill = Image.open(plan.parent/item["background_image"]).convert("RGBA")
@@ -67,7 +106,6 @@ def compose(original, plan, out):
         else:
             fill = Image.new("RGBA", base.size, item["background"])
         canvas.paste(fill,(0,0),patch)
-        allowed = ImageChops.lighter(allowed,patch)
         report = {"id":item["id"],"before":item["before"],"expected":item["text"],"erased":item["erase"]}
         if new:
             font,gap,pos,display = new
@@ -78,12 +116,19 @@ def compose(original, plan, out):
                 raise ValueError("No visible glyphs")
             ink_box = Image.new("L",base.size)
             ImageDraw.Draw(ink_box).rectangle(valid_box(bbox,base.size),fill=255)
-            if ImageChops.multiply(overlap,ink_box).getbbox():
+            if ImageChops.multiply(ImageChops.lighter(allowed,overlap),ink_box).getbbox():
                 raise ValueError("Text bounds overlap")
             overlap = ImageChops.lighter(overlap,ink_box)
+            before_ink = canvas.copy()
             canvas.paste(Image.new("RGBA",base.size,item["color"]),(0,0),ink)
+            visible = sum(delta(before_ink,canvas).histogram()[1:])
+            if not visible:
+                raise ValueError("Label invisible on restored background")
+            report.update(glyph_coverage=True, visible_ink_pixels=visible)
             allowed = ImageChops.lighter(allowed,ink)
             report.update(font=font.getname(),pixel_size=font.size,ink_bounds=bbox,lines=display)
+        allowed = ImageChops.lighter(allowed,patch)
+        report["changed_pixels"] = sum(delta(previous,canvas).histogram()[1:])
         reports.append(report)
     if spec.get("protect"):
         keep = Image.open(plan.parent/spec["protect"]).convert("L")
@@ -93,9 +138,7 @@ def compose(original, plan, out):
     dest = out / "figure.png"
     canvas.save(dest)
     final = Image.open(dest).convert("RGBA")
-    changed = ImageChops.difference(base,final)
-    channels = changed.split()
-    difference = ImageChops.lighter(ImageChops.lighter(*channels[:2]),ImageChops.lighter(*channels[2:]))
+    difference = delta(base,final)
     outside = ImageChops.subtract(difference,allowed.point(lambda v:255 if v else 0))
     report = {"language":spec["language"],"original_sha256":hashlib.sha256(original.read_bytes()).hexdigest(),
               "size":list(final.size),"outside_changed":sum(outside.histogram()[1:]),"labels":reports,

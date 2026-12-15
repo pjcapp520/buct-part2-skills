@@ -5,6 +5,8 @@ description: 从包含 make_figure 的 Matplotlib 脚本按给定 JSON 导出 TI
 
 # 图稿导出与文件级检查
 
+先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+
 ## 将要求映射为可测指标
 
 读取原始工单、案例、技术要求和给定绘图脚本，先列文件名、格式、成品宽高、容差、DPI、颜色、压缩、透明度、线宽、字体、矢量要求、文件大小和每项检验方法。只处理给定图稿和导出规格。核对脚本确实提供 make_figure() 并返回 matplotlib Figure。进入脚本所需资源目录，保留数据和标注，不重做科学分析。
@@ -28,6 +30,12 @@ Python 3.10+，可通过 `python -m pip install "matplotlib>=3.7" "Pillow>=10" "
 - EPS 读 HiResBoundingBox，缺失时再用整数框，检查描边指令、字体资源与实际调用，运算或变换导致线宽不明须借助真实解释器复核。透明效果先按背景预合成并保留其余矢量。用 Ghostscript 实际渲染 `gs -dSAFER -dBATCH -dNOPAUSE -dEPSCrop -sDEVICE=png16m -r144 -sOutputFile=/app/work/check.png 图名.eps`。不能读取或渲染时报告失败。
 - 逐项核对输出目录下按 file_name 指定的成品与 preflight.json。每条检查给出 required、measured、pass（布尔），未测用 null、false 及原因。按实际合同组织 checks 字典或列表。打开最终文件检查文字、裁边、图例、连线和原数据，补记录及方法。all_pass 只在全部必测项实测合格时为真。若不满足，先还原问题再重导，复测同一版文件，避免沿用旧报告。按 output_contract 单独写 result.json，附文件和检查路径。切勿把进程退出码当作通过证据。
 
+## 操作细节与复核
+
+TIFF 在原图导出前按目标毫米和 DPI 计算最近整数像素，核对保存文件的尺寸。不要缩放已渲染的低分辨率图片。PDF 按每个嵌入图像的变换矩阵实测两个方向的放置尺寸。min_image_dpi 取所有图像两轴的最小值，纯矢量页保留未测。可给 no_type3 和 min_font_size_pt，回查 text_bounds_outside 及文本抽取结果。向量路径存在不保证图稿每个元素均为向量，PDF 颜色空间线索也不能替代印刷色彩核验。
+
+每项检查附 status。unmeasured 表示缺少可核实的测量值，pass 保持 false。所有声明项均须逐条比对。保存成品文件 SHA-256 与实测报告，返修重导后重新测量。
+
 ## 最小示例（合成）
 
 requirements.json 为 `{"file_name":"test.tiff","format":"TIFF","width_mm":100,"height_mm":75,"dpi":300,"color_mode":"CMYK","compression":"lzw"}`，drawing.py 如下。运行上面的命令，示例交付 test.tiff 和 preflight.json，分辨率及像素尺寸取自保存后的文件。
@@ -46,4 +54,4 @@ def make_figure():
 
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
-在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止 NaN/Infinity。最终运行 `python "$S/check_case.py" /input/case.json /app/output`，随后人工对照嵌套字段、非标准合同及内容。检查器只核根键、case_id 和显式 path 产物，不能代替专业复核。
+在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。

@@ -1,0 +1,138 @@
+"""Apply verified SVG roles with a reusable style and an explicit per-panel binding table."""
+import copy
+import hashlib
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SVG = "{http://www.w3.org/2000/svg}"
+ET.register_namespace("", SVG[1:-1])
+ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+STYLE = {"fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "font-family",
+         "font-size", "font-style", "font-weight", "letter-spacing", "rx", "ry"}
+
+
+def read_svg(file):
+    tree = ET.parse(file)
+    for element in tree.iter():
+        if element.tag in (SVG+"script", SVG+"foreignObject"):
+            raise ValueError("Use a static editable SVG")
+        for key, value in element.attrib.items():
+            if key.endswith("href") and not value.startswith(("#", "data:image/")):
+                raise ValueError("Resolve external assets into verified local vector content first")
+    return tree
+
+
+def apply_style(node, style):
+    for name, val in style.items():
+        if name not in STYLE:
+            raise ValueError(f"Unapproved style attribute {name}")
+        node.set(name, str(val))
+    old = node.get("style", "")
+    if old:
+        retained = [part for part in old.split(";") if part and part.split(":",1)[0].strip() not in style]
+        node.set("style", ";".join(retained))
+
+
+def symbol(file, box, prefix):
+    asset = copy.deepcopy(read_svg(file).getroot())
+    if not asset.get("viewBox"):
+        raise ValueError("Asset requires a viewBox")
+    if asset.find(".//"+SVG+"style") is not None:
+        raise ValueError("Inline CSS in the asset before reusing it")
+    names = {el.get("id"): prefix+"-"+el.get("id") for el in asset.iter() if el.get("id")}
+    for el in asset.iter():
+        for key, val in list(el.attrib.items()):
+            if key == "id":
+                el.set(key, names[val])
+            elif key.endswith("href") and val.startswith("#"):
+                el.set(key, "#"+names[val[1:]])
+            else:
+                el.set(key, re.sub(r"url\(#([^)]+)\)", lambda m: "url(#"+names[m[1]]+")", val))
+    vx,vy,vw,vh = map(float,re.split(r"[\s,]+",asset.get("viewBox").strip()))
+    x,y,w,h = box
+    if min(w,h,vw,vh) <= 0:
+        raise ValueError("Invalid asset box or viewBox")
+    scale = min(w/vw,h/vh)
+    dx = x + (w-vw*scale)/2 - vx*scale
+    dy = y + (h-vh*scale)/2 - vy*scale
+    asset.tag = SVG+"g"
+    for key in ("width","height","x","y","viewBox","preserveAspectRatio"):
+        asset.attrib.pop(key,None)
+    wrapper = ET.Element(SVG+"g",{"transform":f"translate({dx} {dy}) scale({scale})"})
+    wrapper.append(asset)
+    return wrapper
+
+
+def preview(svg, png):
+    try:
+        import cairosvg
+        cairosvg.svg2png(url=str(svg), write_to=str(png), scale=2)
+        return "CairoSVG"
+    except (ImportError, OSError):
+        try:
+            import pymupdf as pdf
+        except ImportError:
+            import fitz as pdf
+        with pdf.open(stream=svg.read_bytes(), filetype="svg") as doc:
+            doc[0].get_pixmap(matrix=pdf.Matrix(2,2), alpha=True).save(str(png))
+        return "MuPDF"
+
+
+def build(plan, out):
+    spec = json.loads(plan.read_text(encoding="utf-8-sig"))
+    base = plan.parent
+    out.mkdir(parents=True, exist_ok=True)
+    records, written = [], set()
+    for panel in spec["panels"]:
+        source = base/panel["file"]
+        name = panel["output"]
+        if Path(name).name != name or not name.endswith(".svg") or name in written:
+            raise ValueError(f"Use a unique simple SVG filename: {name}")
+        written.add(name)
+        tree = read_svg(source)
+        root = tree.getroot()
+        binding = []
+        before = [s.text for s in tree.iter() if s.tag in (SVG+"text", SVG+"tspan")]
+        for item in panel["bindings"]:
+            matches = [s for s in root.iter() if s.get("id") == item["id"]]
+            if len(matches) != 1:
+                raise ValueError(f"Expected a single node for {item['id']}")
+            node = matches[0]
+            role = spec["roles"][item["role"]]
+            apply_style(node, role.get("style", {}))
+            record = dict(item)
+            if "asset" in role:
+                if node.tag != SVG+"g" or any(c.tag in (SVG+"text",SVG+"tspan") for c in node.iter()):
+                    raise ValueError("Only replace an isolated, unlabeled icon group")
+                path = base/role["asset"]
+                for child in list(node):
+                    node.remove(child)
+                node.append(symbol(path, item["box"], "asset-"+item["id"]))
+                record["asset_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            if "replacement" in item:
+                if len(node) or node.tag not in (SVG+"text",SVG+"tspan") or node.text != item["original"]:
+                    raise ValueError("Check literal term and select a leaf text or tspan")
+                node.text = item["replacement"]
+            binding.append(record)
+        ids = [s.get("id") for s in root.iter() if s.get("id")]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate SVG identifiers")
+        target = out/name
+        if target.resolve() == source.resolve():
+            raise ValueError("Choose a separate output directory")
+        tree.write(target,encoding="utf-8",xml_declaration=True)
+        after = [s.text for s in read_svg(target).iter() if s.tag in (SVG+"text",SVG+"tspan")]
+        engine = preview(target, target.with_suffix(".png"))
+        records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "renderer":engine,"original_text":before,"output_text":after,"bindings":binding})
+    result = {"roles":spec["roles"], "panels":records}
+    (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
+    (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")
+    print("Rendered panels",list(sorted(written)))
+
+
+if __name__ == "__main__":
+    build(*map(Path,sys.argv[1:]))

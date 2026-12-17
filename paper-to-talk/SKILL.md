@@ -5,7 +5,7 @@ description: 将论文、图表与指定母版组织成有页级来源、讲稿�
 
 # 论文到学术汇报
 
-先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
 
 ## 从论文重建汇报主线
 
@@ -56,6 +56,12 @@ build 写出 presentation.pptx、content-map.json 和 objects.json，并回读�
 
 交付时按合同保留真正的源稿、PDF、预览、页序与时长、主张来源、模板/字体版本、核查和变更记录。工单要求独立文件时将台账拆为指定文件。按原始类型填写 result.json，特别核对 case_id、status、editable_source、export_artifact、content_map、compliance_checks、exceptions 及其他必需字段。字段要求内嵌对象时不能只填路径。针对每条限制记录实际证据、结论与尚未确认的风险。所有示例均为合成输入。
 
+## 按工单执行与回查
+
+图表不能可靠转录时，按原件引用。假设 papers 中已登记 A，页面对象可写成 {"kind":"paper_figure","paper":"A","page":2,"crop_pt":[38,92,216,161],"dpi":240,"box":[0.1,0.25,0.65,0.5]}。crop_pt 为 PDF 当前显示方向下的点坐标，顺序为左上 x、左上 y、右下 x、右下 y。先用整页预览定位。旋转页须把提取坐标变换到显示方向，给图例、坐标和标尺留足余量。脚本渲染该区域为可替换图片并保留来源页、坐标和图像摘要，图注和标题另设原生文本框。纯色、越界和过大的裁剪需复核。原图内的曲线和文字仍是位图，不能宣称其底层数据可编辑。
+
+先核对结果页和限制页，再复核结论能否直接回到证据。用 slide-plan.json 和 speaker-notes.md 对照每页原生备注及累计起止秒数。页级映射与对象定位一起交付，无法由文字核验的图片必须单独看原始页。
+
 ## 操作细节与复核
 
 先执行 python "$S/paper.py" /input/paper.pdf index.json。对照物理页、页标签、block 编号和以点为单位的文本框选取原文短摘。将论文加入计划，例如 "papers":{"A":"/input/paper.pdf"}，某页或对象的证据可写作 "evidence":[{"paper":"A","page":2,"quote":"原文短摘"}]。页号从 1 起。同一短摘命中多个块时补上 index.json 实际 block 整数。跨块陈述拆成多个定位。
@@ -75,3 +81,7 @@ build 从源 PDF 重新提取，匹配仅忽略空白和 NFC 等价字符。数�
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
 在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+
+## 交付前的最后一次检查
+
+先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。

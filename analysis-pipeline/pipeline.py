@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from source import read_table, write_json
-from contrasts import analyze
+from contrasts import analyze, export_contrasts
 from plot import render
 
 
@@ -40,7 +40,11 @@ def run(cfg, out):
     stats = analyze(analysis, cfg)
     excluded = int((~keep).sum())
     stats["excluded_missing"] += excluded
+    stats["population"]["basis"]="analysis.csv after complete-case selection"
+    stats["population"]["raw_rows"]=len(data)
+    stats["population"]["excluded_records"]=dropped["_row"].tolist()
     write_json(out / "statistics.json", stats)
+    export_contrasts(stats,out/"contrasts.csv")
     plot = render(data, cfg, out)
     n = {k: r["n"] for k, r in stats["summaries"].items()}
     if (n != plot["n"] or sum(n.values()) + excluded != len(data)
@@ -59,7 +63,7 @@ def run(cfg, out):
                 means[k],summary["mean"],rel_tol=1e-10,abs_tol=1e-12):
             raise ValueError(f"Recheck plotted data for {k}")
     digests = {p:hashlib.sha256((out / p).read_bytes()).hexdigest()
-               for p in ("analysis.csv","marks.csv","statistics.json","missing-fields.csv")}
+               for p in ("analysis.csv","marks.csv","statistics.json","missing-fields.csv","contrasts.csv","series.csv")}
     checks = {"input_sha256":audit["sha256"], "sha256":digests, "plotted_means":means,
               "raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
               "groups": n, "export": plot}
@@ -98,6 +102,11 @@ def run(cfg, out):
                      f"CI [{lo:.5g}, {hi:.5g}], p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
     lines += ["",f"Excluded {excluded} records. See missing-fields.csv for source record numbers and reasons.",
               f"Input SHA-256 {audit['sha256']}."]
+    if "lookup" in audit:
+        join=audit["lookup"]
+        lines += ["",f"Joined {join['input']['source']} on {join['keys']}. "
+                  f"Unmatched rows = {len(join['unmatched_rows'])}. Unused lookup keys = {join['unused_lookup_keys']}.",
+                  f"Lookup SHA-256 {join['input']['sha256']}."]
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
     print(checks)
 

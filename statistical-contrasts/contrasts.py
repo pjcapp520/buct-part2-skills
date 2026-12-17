@@ -143,7 +143,16 @@ def analyze(df, spec):
     report = {"group": group, "endpoint": value, "unit": spec.get("unit"),
               "excluded_missing": int((~complete).sum()), "confidence": level,
               "summaries": {k: describe(x) for k, x in groups.items()}}
+    report["population"]={"input_rows":len(df),"used_rows":len(obs),
+                          "excluded_indices":[str(i) for i in df.index[~complete]],
+                          "missing_endpoint_by_group":{str(k):int(v) for k,v in
+                             df[value].isna().groupby(df[group],dropna=False).sum().items()}}
     design = spec.get("design", "describe")
+    if design=="independent" and spec.get("unit_id"):
+        units=obs[spec["unit_id"]].astype("string").str.strip()
+        if units.isna().any() or units.eq("").any() or units.duplicated().any():
+            raise ValueError("An independent unit is missing or repeated. Inspect clustering or pairing.")
+        report["unit_id"]=spec["unit_id"]
     if design == "describe":
         return report
     if design not in ("paired", "independent") or len(groups) < 2:
@@ -202,10 +211,31 @@ def analyze(df, spec):
     return report
 
 
+def export_contrasts(report,path):
+    import csv
+    names=["first","second","method","n1","n2","effect","estimate","unit","ci_level",
+           "lo","hi","statistic","df","p","p_holm","direction","pointwise_interval","reason"]
+    with path.open("w",encoding="utf-8",newline="") as stream:
+        writer=csv.DictWriter(stream,fieldnames=names)
+        writer.writeheader()
+        for row in report.get("comparisons",[]):
+            first,second=row["first_minus_second"]
+            lo,hi=row.get("pointwise_ci",(None,None))
+            est=row.get("estimate",row.get("mean_difference"))
+            direction="" if est is None else ("positive" if est>0 else "negative" if est<0 else "zero")
+            meaning="unavailable" if lo is None else ("above_zero" if lo>0 else "below_zero" if hi<0 else "includes_zero")
+            writer.writerow(dict(first=first,second=second,method=row["method"],n1=row["n"][0],n2=row["n"][1],
+                effect=row.get("effect","mean difference"),estimate=est,unit="1" if "effect" in row else report["unit"],
+                ci_level=report["confidence"],lo=lo,hi=hi,statistic=row.get("statistic",row.get("t")),df=row.get("df"),
+                p=row.get("p"),p_holm=row.get("p_holm"),direction=direction,pointwise_interval=meaning,reason=row.get("reason")))
+
+
 if __name__ == "__main__":
     config, dest = map(Path, sys.argv[1:])
     cfg = json.loads(config.read_text(encoding="utf-8-sig"))
     frame, provenance = read_table(cfg)
     results = analyze(frame, cfg)
     write_json(dest, {**results, "audit": provenance, "scipy": scipy.__version__, "numpy": np.__version__})
+    if results.get("comparisons"):
+        export_contrasts(results,dest.with_suffix(".contrasts.csv"))
     print("groups", len(results["summaries"]), "contrasts", len(results.get("comparisons", [])))

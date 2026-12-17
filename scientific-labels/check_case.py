@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 import math
+import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -41,17 +43,39 @@ def fields(contract):
         if isinstance(contract.get("properties"), dict):
             required = contract.get("required")
             if not isinstance(required, list):
-                required = list(contract["properties"])
+                required = [k for k,v in contract["properties"].items()
+                            if isinstance(v,dict) and v.get("required") is True]
             return {key: contract["properties"].get(key, {}) for key in required}
         for key in ("required_fields", "required_root_fields", "required_keys", "fields", "required"):
             if isinstance(contract.get(key), list):
                 entries = fields(contract[key])
-                return {k: contract.get(k, v) for k,v in entries.items()}
+                definitions = contract.get("fields",{})
+                if not isinstance(definitions,dict):
+                    definitions={}
+                return {k: definitions.get(k,contract.get(k, v)) for k,v in entries.items()}
         if isinstance(contract.get("fields"), dict):
             return fields(contract["fields"])
         return {k: v for k, v in contract.items()
                 if not isinstance(v, dict) or v.get("required", True)}
     return {}
+
+
+def inspect_file(path):
+    suffix=path.suffix.lower()
+    if suffix==".json":
+        read_json(path)
+    elif suffix in (".pptx",".docx",".xlsx"):
+        entry={".pptx":"ppt/presentation.xml",".docx":"word/document.xml",".xlsx":"xl/workbook.xml"}[suffix]
+        if not zipfile.is_zipfile(path):
+            raise ValueError(f"Unreadable Office document {path.name}")
+        with zipfile.ZipFile(path) as archive:
+            if entry not in archive.namelist() or archive.testzip():
+                raise ValueError(f"Invalid Office package {path.name}")
+    elif suffix in (".pdf",".png",".jpg",".jpeg"):
+        magic={".pdf":b"%PDF-", ".png":b"\x89PNG\r\n\x1a\n",".jpg":b"\xff\xd8\xff",".jpeg":b"\xff\xd8\xff"}
+        with path.open("rb") as stream:
+            if not stream.read(12).startswith(magic[suffix]):
+                raise ValueError(f"Unexpected header in {path.name}")
 
 
 def validate(value, spec, label, out, problems):
@@ -71,16 +95,22 @@ def validate(value, spec, label, out, problems):
     if all(t in types or t == "number" for t in allowed) and not actual.intersection(allowed):
         problems.append(f"{label}: expected {kind}, got {type(value).__name__}")
         return
-    if "enum" in spec and value not in spec["enum"]:
+    if "enum" in spec and not any(x==value and isinstance(x,bool)==isinstance(value,bool) for x in spec["enum"]):
         problems.append(f"{label}: outside enum")
-    if "const" in spec and value != spec["const"]:
+    if "const" in spec and (value != spec["const"] or isinstance(value,bool)!=isinstance(spec["const"],bool)):
         problems.append(f"{label}: const mismatch")
+    if type(value) in (float,int) and (value<spec.get("minimum",value) or value>spec.get("maximum",value)):
+        problems.append(f"{label}: outside numeric bounds")
+    if isinstance(value,str) and (len(value)<spec.get("minLength",0) or len(value)>spec.get("maxLength",len(value))):
+        problems.append(f"{label}: text length {len(value)}")
     if isinstance(value, dict):
         nested = spec.get("properties", {})
         mandatory = spec.get("required")
         if not isinstance(mandatory, list):
             mandatory = [k for k,s in nested.items() if isinstance(s,dict) and s.get("required") is True]
         problems.extend(f"{label}.{k}: missing" for k in mandatory if k not in value)
+        if spec.get("additionalProperties") is False:
+            problems.extend(f"{label}.{k}: unexpected" for k in value.keys()-nested.keys())
         for key in value.keys() & nested.keys():
             validate(value[key], nested[key], f"{label}.{key}", out, problems)
     if isinstance(value, list):
@@ -94,12 +124,13 @@ def validate(value, spec, label, out, problems):
         path = (out / value).resolve()
         if not path.is_relative_to(out.resolve()) or not path.is_file() or not path.stat().st_size:
             problems.append(f"{label}: missing, outside output or empty")
-        elif path.suffix.lower() == ".json":
-            read_json(path)
+        else:
+            inspect_file(path)
 
 
-def check(case, out):
-    result = read_json(out / "result.json")
+def check(case, out, result=None):
+    if result is None:
+        result = read_json(out / "result.json")
     if not isinstance(result, dict):
         raise ValueError("result.json must be an object")
     problems = []
@@ -113,6 +144,8 @@ def check(case, out):
         validate(result[key], spec, key, out, problems)
     contract = case.get("output_contract")
     if isinstance(contract, dict):
+        if contract.get("additionalProperties") is False and "properties" in contract:
+            problems.extend(f"{k}: unexpected" for k in result.keys()-contract["properties"].keys()-{"case_id"})
         optional = contract.get("properties", contract.get("fields", contract))
         if isinstance(optional, dict):
             for key in (optional.keys() & result.keys()) - required.keys():
@@ -122,6 +155,23 @@ def check(case, out):
     if problems:
         raise ValueError(" | ".join(problems))
     print("Checked case_id, fields and supported constraints:", list(required), "Review remaining rules separately.")
+
+
+def finalize(case, out, draft):
+    result=read_json(draft)
+    if not isinstance(result,dict) or not case.get("output_contract"):
+        raise ValueError("Provide a JSON object and read the original output_contract first")
+    result.setdefault("case_id",case["case_id"])
+    for key,spec in fields(case["output_contract"]).items():
+        if (isinstance(spec,dict) and spec.get("type")=="path" and
+                isinstance(spec.get("value"),str) and (out/spec["value"]).is_file()):
+            result.setdefault(key,spec["value"])
+    check(case,out,result)
+    out.mkdir(exist_ok=True,parents=True)
+    with tempfile.NamedTemporaryFile(dir=out,mode="w",encoding="utf-8",delete=False) as stream:
+        json.dump(result,stream,ensure_ascii=False,indent=2,allow_nan=False)
+    Path(stream.name).replace(out/"result.json")
+    check(case,out)
 
 
 def inspect(path, case):
@@ -145,9 +195,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("case", type=Path)
     parser.add_argument("out", type=Path, nargs="?")
+    parser.add_argument("--finalize",type=Path,metavar="DRAFT")
     args = parser.parse_args()
     data = read_json(args.case)
-    if args.out:
+    if args.finalize:
+        if not args.out:
+            parser.error("Provide an output directory before --finalize")
+        finalize(data,args.out,args.finalize)
+    elif args.out:
         check(data, args.out)
     else:
         inspect(args.case, data)

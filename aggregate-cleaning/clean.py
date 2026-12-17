@@ -7,6 +7,7 @@ import sys
 import unicodedata
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation, localcontext
+from statistics import quantiles
 from pathlib import Path
 
 
@@ -58,6 +59,9 @@ def run(source, rules, out):
     cfg = json.loads(rules.read_text(encoding="utf-8-sig"))
     if not cfg.get("fields"):
         raise ValueError("Select fields explicitly")
+    if any((out/n).resolve() in (source.resolve(),rules.resolve())
+           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv"]):
+        raise ValueError("Use an output directory separate from the inputs")
     for spec in cfg["fields"].values():
         ruleset = spec["metrics"].values() if "metrics" in spec else [spec]
         if "metrics" in spec:
@@ -75,7 +79,7 @@ def run(source, rules, out):
     with source.open(encoding=cfg.get("encoding", "utf-8-sig"), newline="") as stream:
         reader = csv.DictReader(stream, delimiter=cfg.get("delimiter", ","))
         headers = reader.fieldnames or []
-        if not headers or len(headers) != len(set(headers)):
+        if not headers or len(headers) != len(set(headers)) or not all(k.strip() for k in headers):
             raise ValueError("Check delimiter or repeated header")
         rows = list(reader)
     keys = cfg["keys"]
@@ -106,9 +110,20 @@ def run(source, rules, out):
             retained[col+"__value"] = val
             retained[col+"__unit"] = rule["target"] if rule else ""
             retained[col+"__qc"] = flag
+            qualifier,limit="",""
+            if flag=="censored":
+                qualifier=re.match(r"(?:<=|>=|[<>≤≥])",text(row[col]))[0]
+                threshold=text(row[col])[len(qualifier):].strip()
+                if threshold:
+                    bound,quality=measure(threshold,unit,rule)
+                    if quality in ("converted","valid"):
+                        if unit in rule.get("units",{}) and Decimal(str(rule["units"][unit][0]))<0:
+                            qualifier=qualifier.translate(str.maketrans("<>≤≥","><≥≤"))
+                        limit=bound
             observed.append(dict(record=i, key=key, column=col, metric=metric, raw=row[col],
                                  raw_unit=raw_unit, unit=unit, normalized=val, target=rule["target"] if rule else "",
-                                 status=flag, key_complete=all(key)))
+                                 status=flag, key_complete=all(key),qualifier=qualifier,
+                                 normalized_limit=limit,iqr_review=False))
         cleaned.append(retained)
     duplicates = [v for v in groups.values() if len(v) > 1]
     conflict_log = []
@@ -119,6 +134,27 @@ def run(source, rules, out):
                              "type":"different_raw_values" if differences else "exact_repeat"})
         for i in ids:
             cleaned[i-1]["_duplicate_group"] = group_id
+    strata=defaultdict(list)
+    for cell in observed:
+        strata[(cell["column"],cell["metric"],cell["target"])].append(cell)
+    summaries=[]
+    for (field,metric,unit),cells in sorted(strata.items()):
+        valid = [item for item in cells if item["normalized"]!=""]
+        if cfg.get("iqr_review") and len(valid)>=4:
+            q1,_,q3=quantiles([Decimal(item["normalized"]) for item in valid],n=4,method="inclusive")
+            span=Decimal("1.5")*(q3-q1)
+            if span>0:
+                for item in valid:
+                    item["iqr_review"]=not q1-span<=Decimal(item["normalized"])<=q3+span
+        by_status=Counter(item["status"] for item in cells)
+        summaries.append({"column":field,"metric":metric,"unit":unit,"records":len(cells),
+             "usable_numeric":len(valid),"without_numeric":len(cells)-len(valid),
+             "without_numeric_rate":(len(cells)-len(valid))/len(cells),
+             "converted":by_status["converted"],"censored":by_status["censored"],
+             "iqr_review":sum(item["iqr_review"] for item in cells),
+             "status_counts":json.dumps(dict(by_status),ensure_ascii=False,sort_keys=True)})
+    if sum(s["records"] for s in summaries)!=len(rows)*len(cfg["fields"]):
+        raise ValueError("Reconcile cell counts with the source")
     counts = Counter((x["metric"], x["status"]) for x in observed)
     report = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
               "rules_sha256": hashlib.sha256(rules.read_bytes()).hexdigest(),
@@ -137,6 +173,28 @@ def run(source, rules, out):
         writer.writeheader()
         for item in observed:
             writer.writerow({**item, "key": json.dumps(item["key"], ensure_ascii=False)})
+    with (out/"quality.csv").open("w",newline="",encoding="utf-8") as stream:
+        writer=csv.DictWriter(stream,fieldnames=summaries[0])
+        writer.writeheader()
+        writer.writerows(summaries)
+    exceptions=0
+    with (out/"exceptions.csv").open("w",newline="",encoding="utf-8") as stream:
+        writer=csv.DictWriter(stream,fieldnames=[*observed[0],"duplicate_group","reasons"])
+        writer.writeheader()
+        for item in observed:
+            dup=cleaned[item["record"]-1]["_duplicate_group"]
+            reasons=[]
+            if item["normalized"]=="": reasons.append(item["status"])
+            if item["iqr_review"]: reasons.append("iqr_review")
+            if not item["key_complete"]: reasons.append("incomplete_key")
+            if dup: reasons.append("duplicate_key")
+            if reasons:
+                writer.writerow({**item,"key":json.dumps(item["key"],ensure_ascii=False),
+                                 "duplicate_group":dup,"reasons":"|".join(reasons)})
+                exceptions+=1
+    report["review_cells"]=exceptions
+    report["table_sha256"]={n:hashlib.sha256((out/n).read_bytes()).hexdigest()
+                       for n in ("cells.csv","cleaned.csv","quality.csv","exceptions.csv")}
     (out / "qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("records", len(rows), "cells", len(observed), "duplicate groups", len(duplicates))
 

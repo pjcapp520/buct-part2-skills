@@ -36,6 +36,20 @@ def render(frame, cfg, out, prior_missing=0):
     levels = [str(k) for k in cfg.get("order", obs["_series"].unique())]
     if not 1 <= len(levels) <= 6 or len(set(levels)) != len(levels) or set(obs["_series"]) != set(levels):
         raise ValueError("Use 1–6 explicit series per panel, with a complete unique order")
+    summary = cfg.get("summary","median_iqr")
+    if summary not in ("median_iqr","mean_ci"):
+        raise ValueError("Unknown summary type")
+    if summary=="mean_ci":
+        if mode!="distribution" or cfg.get("design")!="independent" or cfg.get("log_y"):
+            raise ValueError("Mean t intervals require independent groups on a linear distribution plot")
+        if cfg.get("unit_id"):
+            ids=obs[cfg["unit_id"]].astype("string").str.strip()
+            if ids.isna().any() or ids.eq("").any() or ids.duplicated().any():
+                raise ValueError("Independent units missing or repeated")
+        level=float(cfg.get("confidence",.95))
+        if not 0<level<1:
+            raise ValueError("Invalid confidence")
+        from scipy.stats import t
     out.mkdir(exist_ok=True, parents=True)
     font = cfg.get("font", "DejaVu Sans")
     font_manager.findfont(font, fallback_to_default=False)
@@ -65,8 +79,19 @@ def render(frame, cfg, out, prior_missing=0):
             xpos = i + rng.uniform(-.18, .18, size=len(part))
             obs.loc[part.index, "_mark_x"] = xpos
             ax.scatter(xpos, part[y], s=10, marker=MARKERS[i], c=color, alpha=.62, linewidths=0)
-            ax.vlines(i, q1, q3, linewidth=2, color="#202327")
-            ax.hlines(median, i-.22, i+.22, linewidth=1.5, color="#202327")
+            if summary=="mean_ci":
+                n=len(part)
+                mean=part[y].mean()
+                sd=part[y].std(ddof=1)
+                width=t.ppf((1+level)/2,n-1)*sd/np.sqrt(n) if n>1 and sd>0 else None
+                summaries[-1].update(mean=mean,ci_level=level,
+                    ci_low=mean-width if width is not None else None,ci_high=mean+width if width is not None else None,
+                    ci_note="" if width is not None else "insufficient units or zero spread")
+                ax.errorbar(i,mean,yerr=width,fmt="D",color="#202327",ecolor="#202327",
+                            ms=5,mfc="white",capsize=4,zorder=4)
+            else:
+                ax.vlines(i, q1, q3, linewidth=2, color="#202327")
+                ax.hlines(median, i-.22, i+.22, linewidth=1.5, color="#202327")
         elif mode == "trend":
             path = frame if not group else frame[frame[group].astype("string").eq(name)]
             path = path.dropna(subset=[x]).sort_values(x)
@@ -102,6 +127,12 @@ def render(frame, cfg, out, prior_missing=0):
     encoding = {"distribution": "Horizontal jitter only. Dark bars show median and interquartile range.",
                 "trend": "Lines break at recorded x values with missing responses. Unrecorded times are unknown.",
                 "scatter": "One mark per included observation. Coincident marks can overlap."}
+    if summary=="mean_ci":
+        encoding["distribution"]=(f"Jittered observations. Open diamonds mark group means. "
+                                  f"Bars show pointwise {level:.1%} Student t intervals around each mean.")
+        undefined=[r["series"] for r in summaries if r["ci_note"]]
+        if undefined:
+            encoding["distribution"]+=" Intervals unavailable for " + ", ".join(undefined)+"."
     caption = f"{cfg['ylabel']} by {cfg['xlabel']}. {encoding[mode]} "
     caption += " ".join(f"{k} (n={n})." for k, n in counts.items())
     omitted = prior_missing + len(frame) - len(obs)

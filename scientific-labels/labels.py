@@ -74,7 +74,9 @@ def layout(item, size):
 
 def compose(original, plan, out):
     spec = json.loads(plan.read_text(encoding="utf-8-sig"))
-    base = Image.open(original).convert("RGBA")
+    with Image.open(original) as source:
+        base = source.convert("RGBA")
+        metadata = {k:source.info[k] for k in ("icc_profile","dpi") if source.info.get(k)}
     canvas = base.copy()
     allowed = Image.new("L", base.size)
     overlap = Image.new("L", base.size)
@@ -114,6 +116,9 @@ def compose(original, plan, out):
             bbox = ink.getbbox()
             if not bbox:
                 raise ValueError("No visible glyphs")
+            x,y,r,b=item["box"]
+            if bbox[0]<x or bbox[1]<y or bbox[2]>r or bbox[3]>b:
+                raise ValueError(f"Ink extends past approved label area for {item['id']}")
             ink_box = Image.new("L",base.size)
             ImageDraw.Draw(ink_box).rectangle(valid_box(bbox,base.size),fill=255)
             if ImageChops.multiply(ImageChops.lighter(allowed,overlap),ink_box).getbbox():
@@ -127,8 +132,14 @@ def compose(original, plan, out):
             report.update(glyph_coverage=True, visible_ink_pixels=visible)
             allowed = ImageChops.lighter(allowed,ink)
             report.update(font=font.getname(),pixel_size=font.size,ink_bounds=bbox,lines=display)
+            report["font_sha256"]=hashlib.sha256(Path(font.path).read_bytes()).hexdigest()
+            report["font_index"]=item.get("index",0)
+            report["wording_preserved"]=display.replace("\n","")==item["text"].replace("\n","")
         allowed = ImageChops.lighter(allowed,patch)
         report["changed_pixels"] = sum(delta(previous,canvas).histogram()[1:])
+        report["changed_bbox"]=delta(previous,canvas).getbbox()
+        report["review"]=("no pixel change, check target" if report["changed_pixels"]==0
+                          else "compare saved pixels with reference wording and protected objects")
         reports.append(report)
     if spec.get("protect"):
         keep = Image.open(plan.parent/spec["protect"]).convert("L")
@@ -136,10 +147,14 @@ def compose(original, plan, out):
             raise ValueError("Correction overlaps a protected region")
     out.mkdir(exist_ok=True,parents=True)
     dest = out / "figure.png"
-    canvas.save(dest)
+    if dest.resolve()==original.resolve():
+        raise ValueError("Preserve original image and choose a separate output folder")
+    canvas.save(dest,**metadata)
     final = Image.open(dest).convert("RGBA")
     difference = delta(base,final)
     outside = ImageChops.subtract(difference,allowed.point(lambda v:255 if v else 0))
+    if outside.getbbox():
+        raise ValueError("Unexpected changes outside the approved area")
     report = {"language":spec["language"],"original_sha256":hashlib.sha256(original.read_bytes()).hexdigest(),
               "size":list(final.size),"outside_changed":sum(outside.histogram()[1:]),"labels":reports,
               "review":"Layout and pixel checks only. Confirm glyphs, scientific content and surrounding geometry visually."}

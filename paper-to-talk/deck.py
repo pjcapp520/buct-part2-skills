@@ -13,7 +13,7 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.util import Pt
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from PIL import Image
-from paper import index_pdf, locate
+from paper import index_pdf, locate, crop_figure
 
 
 def digest(blob):
@@ -38,6 +38,10 @@ def describe(shape, deck):
         record["table"] = [[cell.text for cell in row.cells] for row in shape.table.rows]
     if shape.has_chart:
         record["chart"] = [{"name": s.name, "values": list(s.values)} for s in shape.chart.series]
+        try:
+            record["categories"] = [str(c.label) for c in shape.chart.plots[0].categories]
+        except (AttributeError,ValueError,IndexError):
+            record["categories"] = None
         record["chart_sha256"] = digest(shape.chart.part.blob)
         record["workbooks"] = [digest(r.target_part.blob) for r in shape.chart.part.rels.values()
                                if not r.is_external and r.reltype == RT.PACKAGE]
@@ -119,6 +123,60 @@ def fill_text(shape, item):
             p.font.name = item["font"]
 
 
+def chart_data(item):
+    if not item["categories"] or not item["series"]:
+        raise ValueError("Supply explicit chart categories and series")
+    data = CategoryChartData()
+    data.categories = item["categories"]
+    for name,values in item["series"].items():
+        if len(values)!=len(item["categories"]):
+            raise ValueError("Series and category lengths differ")
+        data.add_series(name,values)
+    return data
+
+
+def chart_fields(shape):
+    styles = {XL_CHART_TYPE.COLUMN_CLUSTERED:"column", XL_CHART_TYPE.LINE_MARKERS:"line"}
+    chart = shape.chart
+    if len(chart.plots)!=1 or chart.chart_type not in styles:
+        raise ValueError("Transfer complex charts with their original relationships")
+    categories = chart.plots[0].categories
+    if categories.depth!=1:
+        raise ValueError("Preserve category levels explicitly")
+    series = {s.name:list(s.values) for s in chart.series}
+    if len(series)!=len(chart.series):
+        raise ValueError("Repeated series names need explicit mapping")
+    fields = {"kind":"chart","style":styles[chart.chart_type],
+              "categories":[str(c.label) for c in categories],"series":series}
+    if chart.value_axis.has_title:
+        fields["axis"]=chart.value_axis.axis_title.text_frame.text
+    return fields
+
+
+def import_object(item, source):
+    if source is None or not 1 <= item["from_page"] <= len(source.slides):
+        raise ValueError("Provide an existing source page for native transfer")
+    origin = next((s for s in source.slides[item["from_page"]-1].shapes
+                   if s.shape_id==item["from_id"]),None)
+    if origin is None:
+        raise ValueError("Source object does not exist")
+    if origin.has_table:
+        if any(c.is_merge_origin or c.is_spanned for c in origin.table.iter_cells()):
+            raise ValueError("Preserve merged cells using explicit table edits")
+        payload = {"kind":"table","rows":[[c.text for c in row.cells] for row in origin.table.rows]}
+    elif origin.has_chart:
+        payload = chart_fields(origin)
+    elif origin.shape_type==MSO_SHAPE_TYPE.PICTURE:
+        if any(abs(x)>1e-6 for x in (origin.crop_left,origin.crop_right,origin.crop_top,origin.crop_bottom)):
+            raise ValueError("Source picture has cropping. Confirm the intended visible region.")
+        payload = {"kind":"picture"}
+    elif origin.has_text_frame:
+        payload = {"kind":"text","text":origin.text}
+    else:
+        raise ValueError("Unrecognized object. Review before migrating it.")
+    return {**item,**payload}
+
+
 def add_object(slide, deck, item, source, root):
     kind = item.get("kind", "text")
     if "slot" in item or "id" in item:
@@ -132,7 +190,24 @@ def add_object(slide, deck, item, source, root):
             fill_text(shape, item)
             return shape
         if kind == "cell":
-            shape.table.cell(item["row"], item["col"]).text = item["text"]
+            if min(item["row"], item["col"]) < 0:
+                raise ValueError("Invalid table index")
+            cell = shape.table.cell(item["row"],item["col"])
+            if cell.is_spanned or ("before" in item and item["before"]!=cell.text):
+                raise ValueError("Check the original table cell and merge status")
+            if "replace_run" in item:
+                fill_text(cell,item)
+            else:
+                cell.text=item["text"]
+            return shape
+        if kind == "chart_values":
+            fields = chart_fields(shape)
+            if (fields["categories"]!=item["categories"] or fields["series"]!=item["before"]
+                    or list(fields["series"])!=list(item["series"])):
+                raise ValueError("Chart precondition failed. Check categories, series order and prior values")
+            shape.chart.replace_data(chart_data(item))
+            if chart_fields(shape)["series"]!=item["series"]:
+                raise ValueError("Chart data did not round-trip")
             return shape
         if kind == "move":
             shape.left, shape.top, shape.width, shape.height = rectangle(item["box"], deck)
@@ -140,6 +215,8 @@ def add_object(slide, deck, item, source, root):
         if "id" in item:
             raise ValueError("For an existing drawing, use a targeted XML or native chart edit")
         bounds = (shape.left, shape.top, shape.width, shape.height)
+        if any(v is None for v in bounds):
+            raise ValueError("Resolve placeholder geometry before replacing it")
         shape._element.getparent().remove(shape._element)
     else:
         bounds = rectangle(item["box"], deck)
@@ -148,7 +225,9 @@ def add_object(slide, deck, item, source, root):
         fill_text(shape, item)
         return shape
     if kind == "picture":
-        if "from_page" in item:
+        if "_crop" in item:
+            blob = item["_crop"]
+        elif "from_page" in item:
             if source is None or not 1<=item["from_page"]<=len(source.slides):
                 raise ValueError("Invalid source picture page")
             old = source.slides[item["from_page"]-1]
@@ -173,12 +252,7 @@ def add_object(slide, deck, item, source, root):
                     cell.text_frame.paragraphs[0].font.size = Pt(item["pt"])
         return shape
     if kind == "chart":
-        data = CategoryChartData()
-        data.categories = item["categories"]
-        for name, values in item["series"].items():
-            if len(values) != len(data.categories):
-                raise ValueError("Series and category lengths differ")
-            data.add_series(name, values)
+        data = chart_data(item)
         kind_id = {"column": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS}
         shape = slide.shapes.add_chart(kind_id[item["style"]], *bounds, data)
         shape.chart.has_legend = len(item["series"]) > 1
@@ -261,6 +335,15 @@ def build(plan_path, out):
             slide = deck.slides.add_slide(master.slide_layouts[page["layout"]])
         bindings = []
         for item in page["objects"]:
+            if item.get("kind")=="native":
+                if edit:
+                    raise ValueError("Use native transfer in target-template mode")
+                item=import_object(item,source)
+            if item.get("kind")=="paper_figure":
+                key=item["paper"]
+                clip={"paper":key,"page":item["page"],"crop_pt":item["crop_pt"],"dpi":item.get("dpi",240)}
+                blob=crop_figure(root/plan["papers"][key],papers[key],clip)
+                item={**item,"kind":"picture","_crop":blob,"evidence":[clip,*item.get("evidence",[])]}
             shape = add_object(slide, deck, item, source, root)
             if item.get("name"):
                 shape.name = item["name"]
@@ -270,6 +353,8 @@ def build(plan_path, out):
             for key in ("slot","from_page","from_id","source_ref"):
                 if key in item:
                     bindings[-1][key] = item[key]
+            if "_crop" in item:
+                bindings[-1]["image_sha256"]=digest(item["_crop"])
         notes = slide.notes_slide.notes_text_frame
         if notes is None:
             raise ValueError("Template has no notes text frame")
@@ -304,6 +389,15 @@ def build(plan_path, out):
               "source_sha256": digest(source_path.read_bytes()) if source_path else None,
               "deck_sha256": reopened["sha256"]}
     save_json(out / "content-map.json", ledger)
+    notes_lines=["# "+str(plan["audience"]),""]
+    elapsed=0
+    for rec in records:
+        end=elapsed+rec["seconds"]
+        notes_lines += [f"## {rec['page']}. {rec['claim']}","",f"{elapsed}–{end} s","",rec["notes"],"",
+                        str(rec["uncertainty"]),""]
+        elapsed=end
+    (out/"speaker-notes.md").write_text("\n".join(notes_lines),encoding="utf-8")
+    save_json(out/"slide-plan.json",plan)
     save_json(out / "objects.json", reopened)
     print("Reopened", len(pages), "slides with speaker notes")
 

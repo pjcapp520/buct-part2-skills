@@ -1,5 +1,6 @@
 """Apply verified SVG roles with a reusable style and an explicit per-panel binding table."""
 import copy
+import csv
 import hashlib
 import json
 import re
@@ -120,6 +121,20 @@ def build(plan, out):
     base = plan.parent
     out.mkdir(parents=True, exist_ok=True)
     records, written = [], set()
+    terms = {}
+    if spec.get("terms_csv"):
+        with (base/spec["terms_csv"]).open(encoding="utf-8-sig",newline="") as stream:
+            for row in csv.DictReader(stream):
+                key=(row["file"],row["id"])
+                if key in terms or not row["original"] or not row["replacement"]:
+                    raise ValueError("Ambiguous term replacement. Check file, id and literal text")
+                terms[key]={k:row[k] for k in ("original","replacement")}
+    if spec.get("roles_file"):
+        if "roles" in spec:
+            raise ValueError("Choose a single source of role definitions")
+        spec["roles"]=json.loads((base/spec["roles_file"]).read_text(encoding="utf-8-sig"))
+    used_terms=set()
+    plans = {str((base/p["file"]).resolve()) for p in spec["panels"]}
     for panel in spec["panels"]:
         source = base/panel["file"]
         name = panel["output"]
@@ -140,6 +155,13 @@ def build(plan, out):
                 raise ValueError(f"Check count for role {role} in {name}")
         before = [s.text for s in tree.iter() if s.tag in (SVG+"text", SVG+"tspan")]
         for item in panel["bindings"]:
+            key=(panel["file"],item["id"])
+            if key in terms:
+                if "replacement" in item and (item["replacement"]!=terms[key]["replacement"] or
+                                               item.get("original")!=terms[key]["original"]):
+                    raise ValueError("Inconsistent inline and CSV wording")
+                item={**item,**terms[key]}
+                used_terms.add(key)
             matches = [s for s in root.iter() if s.get("id") == item["id"]]
             if len(matches) != 1:
                 raise ValueError(f"Expected a single node for {item['id']}")
@@ -168,7 +190,7 @@ def build(plan, out):
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate SVG identifiers")
         target = out/name
-        if target.resolve() == source.resolve():
+        if str(target.resolve()) in plans:
             raise ValueError("Choose a separate output directory")
         tree.write(target,encoding="utf-8",xml_declaration=True)
         saved = read_svg(target)
@@ -180,7 +202,10 @@ def build(plan, out):
                         "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
                         "role_counts":dict(usage), "geometry_sha256":fingerprint,
                         "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
-    result = {"roles":spec["roles"], "panels":records}
+    if used_terms!=set(terms):
+        raise ValueError(f"Term targets missing from bindings: {sorted(set(terms)-used_terms)}")
+    result = {"roles":spec["roles"], "panels":records,"terms_applied":len(used_terms),
+              "role_counts":dict(sum((Counter(r["role_counts"]) for r in records),Counter()))}
     (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")
     print("Rendered panels",list(sorted(written)))

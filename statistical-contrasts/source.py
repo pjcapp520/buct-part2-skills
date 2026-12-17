@@ -4,6 +4,8 @@ import hashlib
 import json
 import sqlite3
 import sys
+from collections import defaultdict
+from decimal import Decimal,InvalidOperation
 from pathlib import Path
 
 import pandas as pd
@@ -34,7 +36,11 @@ def read_table(spec):
     else:
         delim = spec.get("delimiter", "\t" if path.suffix.lower() == ".tsv" else ",")
         with path.open(encoding=spec.get("encoding", "utf-8-sig"), newline="") as file:
-            names = next(csv.reader(file, delimiter=delim), [])
+            reader=csv.reader(file,delimiter=delim,strict=True)
+            names=next(reader,[])
+            for index,row in enumerate(reader,1):
+                if len(row)!=len(names):
+                    raise ValueError(f"Malformed record {index}. Check field counts and blank lines")
         if not names or len(names) != len(set(names)) or any(not col.strip() for col in names):
             raise ValueError("CSV header must be nonempty and unique before type inference")
         frame = pd.read_csv(path, sep=delim, dtype=str, keep_default_na=False,
@@ -43,7 +49,36 @@ def read_table(spec):
         raise ValueError("Empty selection or ambiguous column names")
     audit["columns"] = list(frame)
     audit["rows"] = len(frame)
-    for name in (spec.get("group"),spec.get("pair_id"),*spec.get("keys",[]),*spec.get("unique_by",[])):
+    if "lookup" in spec:
+        ext = spec["lookup"]
+        if "lookup" in ext:
+            raise ValueError("Stage joins one at a time")
+        keys = ext["on"]
+        if not isinstance(keys,list) or not keys or len(keys)!=len(set(keys)):
+            raise ValueError("Supply distinct shared key columns in lookup.on")
+        lookup,info = read_table(ext)
+        payload = ext["columns"]
+        if (not payload or len(payload)!=len(set(payload)) or set(payload)&set(frame)
+                or "_merge" in set(frame)|set(lookup)):
+            raise ValueError("Lookup value fields must have distinct, unused names")
+        for table in (frame,lookup):
+            if table[keys].isna().any().any() or any(table[k].astype(str).str.strip().eq("").any() for k in keys):
+                raise ValueError("Resolve incomplete lookup keys before joining")
+        if lookup.duplicated(keys).any():
+            raise ValueError("Lookup could multiply observations. Resolve repeated keys.")
+        pre=frame[keys].drop_duplicates().merge(lookup[keys],on=keys,how="outer",indicator=True,validate="1:1")
+        frame=frame.merge(lookup[keys+payload],on=keys,how="left",indicator=True,sort=False,validate="m:1")
+        missing=frame["_merge"].eq("left_only")
+        audit["lookup"]={"keys":keys,"input":info,"fields":payload,
+                         "unmatched_rows":[int(i)+1 for i in frame.index[missing]],
+                         "unmatched_keys":int((pre["_merge"]=="left_only").sum()),
+                         "unused_lookup_keys":int((pre["_merge"]=="right_only").sum()),
+                         "rows_after":len(frame)}
+        if len(frame)!=audit["rows"] or (missing.any() and not ext.get("allow_unmatched",False)):
+            raise ValueError(f"Unmatched rows at 1-based records {audit['lookup']['unmatched_rows'][:20]}")
+        frame=frame.drop(columns="_merge")
+        audit["joined_columns"]=list(frame)
+    for name in (spec.get("group"),spec.get("pair_id"),spec.get("unit_id"),*spec.get("keys",[]),*spec.get("unique_by",[])):
         if name:
             missing = frame[name].astype("string").str.strip().isin(spec.get("missing_by_column",{}).get(name,[""]))
             frame[name] = frame[name].mask(missing)
@@ -64,3 +99,59 @@ def read_table(spec):
 
 def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+
+
+def reconcile(cfg,out):
+    """Compare source multisets, preserving duplicate counts, nulls, literal IDs and source row numbers."""
+    mapping=cfg["columns"]
+    numeric=set(cfg.get("numeric",[]))
+    if not mapping or len(mapping)!=len(set(mapping.values())) or not numeric.issubset(mapping):
+        raise ValueError("Give an unambiguous map of source to comparison columns")
+    def normalized(value,name,index):
+        if pd.isna(value) or str(value) in cfg.get("missing_by_column",{}).get(name,[]):
+            return None
+        if name not in numeric:
+            return str(value)
+        try:
+            v=Decimal(str(value).strip())
+            if not v.is_finite():
+                raise InvalidOperation
+            return v
+        except InvalidOperation:
+            raise ValueError(f"Invalid numeric comparison field {name} at record {index}") from None
+    def load(side,cols):
+        spec=cfg[side]
+        if any(k in spec for k in ("numeric","lookup","missing_by_column","group","keys","unique_by","unit_id","pair_id")):
+            raise ValueError("Use untransformed inputs. Put numeric and missing_by_column at plan root.")
+        df,meta=read_table(spec)
+        groups=defaultdict(list)
+        for i,row in enumerate(df[list(cols)].itertuples(index=False,name=None),1):
+            groups[tuple(normalized(v,k,i) for v,k in zip(row,mapping))].append(i)
+        return groups,meta
+    a,left=load("left",mapping.keys())
+    b,right=load("right",mapping.values())
+    out.mkdir(exist_ok=True,parents=True)
+    matched=0
+    with (out/"differences.csv").open("w",encoding="utf-8",newline="") as stream:
+        writer=csv.writer(stream)
+        writer.writerow(["normalized_values","left_n","right_n","left_records","right_records"])
+        for key in dict.fromkeys([*a,*b]):
+            x,y=a.get(key,[]),b.get(key,[])
+            matched+=min(len(x),len(y))
+            if len(x)!=len(y):
+                writer.writerow([json.dumps(key,default=str,ensure_ascii=False),len(x),len(y),
+                                 json.dumps(x),json.dumps(y)])
+    report={"left":left,"right":right,"columns":mapping,"numeric":sorted(numeric),
+            "missing_by_column":cfg.get("missing_by_column",{}),"matched":matched,
+            "unmatched_left":left["rows"]-matched,"unmatched_right":right["rows"]-matched,
+            "all_match":left["rows"]==matched==right["rows"]}
+    write_json(out/"reconciliation.json",report)
+    return report
+
+
+if __name__=="__main__":
+    config,out=map(Path,sys.argv[1:])
+    report=reconcile(json.loads(config.read_text(encoding="utf-8-sig")),out)
+    print("Matched records",report["matched"],"all mapped values agree",report["all_match"])
+    if not report["all_match"]:
+        raise SystemExit("Compare differences.csv before selecting an analysis source")

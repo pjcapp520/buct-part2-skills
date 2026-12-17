@@ -5,7 +5,7 @@ description: 按给定正确文本、双语词表和目标语言精确修正科�
 
 # 定点修正与双语图稿排版
 
-先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
 
 ## 文字真值与定位
 
@@ -18,6 +18,10 @@ description: 按给定正确文本、双语词表和目标语言精确修正科�
 3. 核查字体文件覆盖所需字形（fc-match 加 fontTools cmap）。按分组固定字号阶梯，用真实字体度量。优先按语义换行，双语按工单给定顺序。数字和单位、分子式、运算符及上下标绑定。长词换行后仍拥挤时沿空白区域拓宽框，保持与锚点联系，最后才在许可范围调字号。上标/下标用确认的 Unicode 或单独基线与字号，复杂公式用真实公式排版后局部合成，核对表达式。
 4. Python 3.10+，可用 `python -m pip install "Pillow>=10" "fonttools>=4"`。运行 `python "$S/labels.py" original.png plan.json /app/output`。size 为原宽高。每项给原文、确认的 text、erase 矩形数组、box 排版矩形 [左,上,右开,下开]、背景色或同尺寸 background_image、字体路径、字号上下界和字色。可选 lines 仅插入换行，index 选 TTC 字体；可选 mask 为灰度精细擦除掩膜，protect 为全局白色保护区。指定删除用 text 为空且 delete 为 true。多语言分文件时每次从原图重新执行，分别存放再按合同命名。
 5. 默认生成 figure.png 和 labels_check.json。重新打开，对每处逐字核对原词残留、目标语言、断行、边界和字体覆盖，在核对表加 observed、判定来源与仍需复查的项目。渲染意图不等于实际识别结果。比对前后整图尺寸和允许掩膜之外的像素差，检查掩膜之内的边框、箭头及背景，确认没有盖掉非目标字。脚本检测重叠或过小容器会停止，修订坐标、掩膜、字体或断行再运行；无法定位的标签保留并说明。
+
+## 按工单执行与回查
+
+按原图坐标逐个核对目标区域。标签报告记录实际字形边界、字体文件摘要、TTC 索引、换行前后字符一致性与 changed_bbox。wording_preserved 核的是送去排版的字符串，最终仍需查看导出图上的字形与语言。原图含 DPI 或 ICC 信息时随 PNG 保存。删除操作若改动像素为零，回到原图核实选区。文字与保护区相交时收紧掩膜或重排，禁止取消对邻近科学对象的保护来绕过检查。
 
 ## 操作细节与复核
 
@@ -37,3 +41,7 @@ description: 按给定正确文本、双语词表和目标语言精确修正科�
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
 在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+
+## 交付前的最后一次检查
+
+先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。

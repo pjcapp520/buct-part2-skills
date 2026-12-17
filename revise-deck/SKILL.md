@@ -5,7 +5,7 @@ description: 按学术汇报工单生成或局部修订真实起始稿，保留�
 
 # 学术演示稿的生成与定点修订
 
-先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
 
 ## 选择工作模式
 
@@ -58,6 +58,12 @@ build 写出 presentation.pptx、content-map.json 和 objects.json，并回读�
 
 交付时按合同保留真正的源稿、PDF、预览、页序与时长、主张来源、模板/字体版本、核查和变更记录。工单要求独立文件时将台账拆为指定文件。按原始类型填写 result.json，特别核对 case_id、status、editable_source、export_artifact、content_map、compliance_checks、exceptions 及其他必需字段。字段要求内嵌对象时不能只填路径。针对每条限制记录实际证据、结论与尚未确认的风险。所有示例均为合成输入。
 
+## 按工单执行与回查
+
+编辑数值前用 inspect 获取对象 ID，回到原论文或数据表逐值确认。简单原生分组柱图或带标记的折线图可用 {"kind":"chart_values","id":4,"categories":["A","B"],"before":{"Reading":[2,8]},"series":{"Reading":[2,3]}}。示例假设原资料已确认第二个值应为 3。系列顺序、原值或类别不符会停止。替换数据时保留图表对象，并同步内嵌工作簿。表格用 {"kind":"cell","id":5,"row":2,"col":1,"before":"8","text":"3"}，行列从 0 起。两处更正和所有引用数字都要写进 change，回读 changes.json，并用原始资料复核。
+
+复合图、外链数据、多层类目、日期轴和合并表格需逐对象另行处理。对象摘要用于找差异，无法验证版式质量。核对 slide-plan.json、speaker-notes.md、备注、图中标签和渲染页，特别检查未申请修改的内容是否仍然完整。
+
 ## 操作细节与复核
 
 replace_run 可以跨同一段落中的多个普通文本片段，要求旧串只出现一次且完整目标 text 一致。新文字继承首个命中片段样式，保留区间外的文字和样式。公式、域、超链接、软换行或需多种样式的替换请逐节点操作。保留原备注时在该页指定 "keep_notes":true 并略去 notes，前提是起始稿已有完整备注。需要改讲稿时给出新 notes。
@@ -79,3 +85,7 @@ replace_run 可以跨同一段落中的多个普通文本片段，要求旧串�
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
 在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+
+## 交付前的最后一次检查
+
+先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。

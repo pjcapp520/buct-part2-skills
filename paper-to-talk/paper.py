@@ -53,6 +53,31 @@ def locate(ref, papers):
     return {**source,"status":"literal_match","block":hits[0]["block"],"bbox_pt":hits[0]["bbox_pt"]}
 
 
+def crop_figure(path, meta, ref):
+    """Rasterize only a requested region in visible page coordinates, in points."""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    page = ref["page"]
+    if type(page) is not int or not 1 <= page <= len(meta["pages"]):
+        raise ValueError("Source figure page outside document")
+    dpi = int(ref.get("dpi",240))
+    if not 72 <= dpi <= 600:
+        raise ValueError("Check figure dpi in the range 72 to 600")
+    with fitz.open(path) as doc:
+        source = doc[page-1]
+        box = fitz.Rect(ref["crop_pt"])
+        if box.is_empty or box.is_infinite or not source.rect.contains(box):
+            raise ValueError("Figure box must lie inside the visible PDF page")
+        if box.get_area() * (dpi/72)**2 > 36000000:
+            raise ValueError("Reduce figure crop or dpi before rendering")
+        pix = source.get_pixmap(clip=box,dpi=dpi,alpha=False,annots=False)
+        if pix.is_unicolor:
+            raise ValueError("Empty or solid-colour crop. Inspect the original page.")
+        return pix.tobytes("png")
+
+
 if __name__=="__main__":
     src,dest = map(Path,sys.argv[1:])
     index = index_pdf(src)

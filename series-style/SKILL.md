@@ -5,7 +5,7 @@ description: 依据已有图稿、指定素材与样式参考，统一科研系�
 
 # 系列图的受控素材复用
 
-先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
 
 ## 先锁定科学结构
 
@@ -20,6 +20,12 @@ description: 依据已有图稿、指定素材与样式参考，统一科研系�
 3. Python 3.10+。用现成 CairoSVG 2.7+ 和 Cairo 或 `python -m pip install "PyMuPDF>=1.23"`。运行 `python "$S/series.py" /app/work/plan.json /app/output`。相对文件名从计划文件所在目录解析。roles 定义 style 和可选 asset，panels 的 bindings 对应唯一元素 id 和 role；asset 需实际 SVG 及 viewBox，box 为 [x,y,w,h]。有明示术语表时用 original 和 replacement 精确替换叶文本。图元样式直接应用，脚本不自行识别图义。工作文件避免同名覆盖。
 4. 每张图生成可编辑 SVG 与两倍 PNG，同时输出 asset-map.json 和 style.json。按合同重命名并更新相对引用，把必要素材以合同允许形式附在可复现目录。额外记录对象数、坐标、受保护项与用词的前后对照，核对新图和旧图同角色的摘要或样式。既查 SVG 节点，也看渲染结果：遮挡、缺字、边缘裁切、连接断开、左右颠倒、图例色值和新增节点。若输出图标被文本覆盖，先修局部框再重跑，不能为容纳图标删减内容。
 5. 无法可靠解析的图片用锁定几何的分层编辑或允许的局部模型修复，逐项核原稿，明确标记栅格部分。不要把整图嵌在 SVG 当作可编辑重建。
+
+## 按工单执行与回查
+
+先把指定风格转换为角色定义，只改变获准的属性。下一批面板可以用 "roles_file":"previous/style.json" 复用首轮生成的角色表，省略内嵌 roles。角色表中 asset 的相对路径按本次计划文件所在目录解析，复制计划时也要带上已确认的素材，并对照上轮摘要。
+
+术语表按输入文件名和元素 ID 精确定位。在计划中指定 "terms_csv":"terms.csv"，CSV 表头为 file,id,original,replacement。先将案例词表映射为这四列，逐项核对原字词及目标节点。缺少 ID、目标未绑定、原文不同或两套指令冲突时先修正计划。检查 asset-map.json 的各面板 role_counts、汇总数量和 terms_applied，再沿箭头复核流程与空间方向。确认实际渲染后才交付。
 
 ## 操作细节与复核
 
@@ -39,3 +45,7 @@ asset-map.json 记录角色计数、替换范围、产物摘要和几何摘要�
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
 在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+
+## 交付前的最后一次检查
+
+先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。

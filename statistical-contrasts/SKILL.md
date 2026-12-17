@@ -5,7 +5,7 @@ description: 对有组别和真实观测单位的科研数据做描述统计、�
 
 # 可追溯的统计比较与结果解读
 
-先读 /input/case.json、task.md 和实际材料。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
 
 ## 先写明估计目标
 
@@ -24,6 +24,20 @@ description: 对有组别和真实观测单位的科研数据做描述统计、�
 - 运行 `python "$S/contrasts.py" plan.json estimates.json`。Python 3.10+，安装 `python -m pip install "pandas>=2" "numpy>=1.24" "scipy>=1.10"`，XLSX 另需 openpyxl。design 选 describe、independent 或 paired。配对需 pair_id。指定 order、confidence 及预设 contrasts（如 [["B","A"]]）；缺省用出现次序和全对。每项效应为第一组减第二组的原单位均值差，双侧 Welch 或配对 t，Satterthwaite 或配对自由度。区间是单项区间，p_holm 在整个比较族内按升序乘剩余项数、累积取大并截到 1。保留原 p。空组、零标准误、对内重复或不足两单位时记录原因。
 - 三组及以上先按设计检验总体差异，按需补做经典方差分析或重复测量分析，报告 F/H、自由度、p 和匹配效应量；重复测量须在单位内处理。分类列联核对期望数，稀疏 2×2 用 Fisher。相关任务先检查非线性和极端点，给 Pearson 或 Spearman 与成对有效 n。偏态小样本若改用秩或置换，写清检验目标和可交换性，固定随机种子，配对按整对抽样。避免将秩差直接称为均值差。回归核查残差、共线、尺度、影响点及训练测试泄漏。
 - 交付包含方向、单位、效应估计、区间、统计量/自由度、原始及校正 p、诊断与限制的表。用组内原点加区间图或配对连线，标注区间定义。逐个数字回查全精度表，独立核对一项均值差与标准误。解释不确定性、实际意义阈值和可支持范围，区间跨零不能推导两组等价。脚本内置连续终点均值及秩比较，其他统计量随工单编写并保存。
+
+## 按工单执行与回查
+
+在选检验方法前明确观测单位、比较顺序、估计目标、单位与比较族。独立设计可在计划中指定 "unit_id":"sample_id"，若完整记录中的独立单位重复或缺失，先查重复测量、技术重复或聚类结构，不能把技术重复当成额外样本。配对设计先核对完整对数与差值方向。
+
+若命令的目标是 estimates.json，存在比较时还会生成 estimates.contrasts.csv。按 first 减 second 读取均值差，秩效应的单位标为 1。direction 只表达估计方向，pointwise_interval 只判断单项区间和零的位置。逐条写明估计、区间、校正后 p、效应适用条件和实际意义阈值。不可用项读取 reason，不能填零。以 population 追溯未纳入的来源索引。
+
+## 同一份数据有两种载体时
+
+运行 python "$S/source.py" compare.json /app/work/compare。示例配置如下。
+~~~json
+{"left":{"file":"snapshot.csv"},"right":{"file":"copy.sqlite","sql":"SELECT code, amount FROM measurements ORDER BY code"},"columns":{"id":"code","mass":"amount"},"numeric":["mass"],"missing_by_column":{"mass":["ND"]}}
+~~~
+columns 从左列映射到右列，覆盖所有待比较字段。标识符保留前导零。numeric 和确证的缺失码用左列名写在根层。两个来源按映射后的行值与出现次数比对，行序不同可以相等。必须先确认版本、单位、粒度与空值口径，SQL 数值读取遵循驱动实际精度。检查 reconciliation.json 的两份哈希、查询、行数和匹配数。差异会写入 differences.csv 并以非零状态退出，按两侧记录号查证。禁止合并同一份观测的两种副本。若仅有一个来源，按实际工单分析并如实说明无法交叉核对。
 
 ## 操作细节与复核
 
@@ -46,3 +60,7 @@ measure.csv 表头为 arm,y，A 组两行值 1、3，B 组两行值 2、6。将�
 安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
 
 在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+
+## 交付前的最后一次检查
+
+先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。

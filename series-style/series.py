@@ -40,6 +40,47 @@ def read_svg(file):
     return tree
 
 
+def inspect_svg(source,workcopy,inventory):
+    """Name selectable parts on an editable copy, without guessing their scientific roles."""
+    if len({source.resolve(),workcopy.resolve(),inventory.resolve()})!=3:
+        raise ValueError("Choose separate source, working SVG and inventory paths")
+    tree=read_svg(source)
+    root=tree.getroot()
+    taken={e.get("id") for e in root.iter() if e.get("id")}
+    parts=[]
+    tags={"g","rect","circle","ellipse","image","line","polyline","polygon","path","use","text","tspan"}
+    def visit(node,parent=None):
+        tag=node.tag.split("}")[-1]
+        if tag in ("defs","symbol","clipPath","mask","marker","pattern"):
+            return
+        if tag in tags:
+            key=node.get("id")
+            generated=not key
+            if generated:
+                key=f"part-{len(parts)+1}"
+                while key in taken:
+                    key+="-local"
+                node.set("id",key)
+                taken.add(key)
+            record={"id":key,"parent":parent,"generated_id":generated,"type":tag,
+                    "attributes":{k:v for k,v in node.attrib.items() if not k.endswith("href")},
+                    "wording":"".join(node.itertext()) if tag in ("text","tspan") else None}
+            parts.append(record)
+            parent=key
+        for child in node:
+            visit(child,parent)
+    visit(root)
+    if workcopy.exists() or inventory.exists():
+        raise FileExistsError("Keep reviewed files. Use new inspection output paths")
+    workcopy.parent.mkdir(exist_ok=True,parents=True)
+    inventory.parent.mkdir(exist_ok=True,parents=True)
+    tree.write(workcopy,encoding="utf-8",xml_declaration=True)
+    inventory.write_text(json.dumps({"source":source.name,"original_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
+        "viewBox":root.get("viewBox"),"working_svg":workcopy.name,"parts":parts},
+        ensure_ascii=False,indent=2),encoding="utf-8")
+    print("Inventory",len(parts),"items. Check inherited styles and group transforms before binding.")
+
+
 def geometry(root, replaced):
     """Fingerprint ordered nodes outside the explicitly replaced icon interiors."""
     rows = []
@@ -85,7 +126,7 @@ def symbol(file, box, prefix):
             elif key.endswith("href") and val.startswith("#"):
                 el.set(key, "#"+names[val[1:]])
             else:
-                el.set(key, re.sub(r"url\(#([^)]+)\)", lambda m: "url(#"+names[m[1]]+")", val))
+                el.set(key, re.sub(r"""url\(\s*['"]?#([^'"\s)]+)['"]?\s*\)""", lambda m: "url(#"+names[m[1]]+")", val))
     vx,vy,vw,vh = map(float,re.split(r"[\s,]+",asset.get("viewBox").strip()))
     x,y,w,h = box
     if min(w,h,vw,vh) <= 0:
@@ -103,10 +144,20 @@ def symbol(file, box, prefix):
 
 def preview(svg, png):
     try:
+        import resvg_py
+    except (ImportError,OSError):
+        pass
+    else:
+        png.write_bytes(resvg_py.svg_to_bytes(svg_path=str(svg),zoom=2.0,dpi=96.0))
+        return "resvg-py"
+    try:
         import cairosvg
         cairosvg.svg2png(url=str(svg), write_to=str(png), scale=2)
         return "CairoSVG"
     except (ImportError, OSError):
+        if any(e.tag in (SVG+"linearGradient",SVG+"radialGradient",SVG+"pattern",SVG+"filter",SVG+"mask")
+               for e in read_svg(svg).iter()):
+            raise ValueError("Complex paint needs a compatible renderer. Install resvg-py or render in a verified SVG editor")
         try:
             import pymupdf as pdf
         except ImportError:
@@ -114,6 +165,73 @@ def preview(svg, png):
         with pdf.open(stream=svg.read_bytes(), filetype="svg") as doc:
             doc[0].get_pixmap(matrix=pdf.Matrix(2,2), alpha=True).save(str(png))
         return "MuPDF"
+
+
+def lock_nodes(root,protected,edited=()):
+    """Include parents because inherited paint can change an untouched child."""
+    index={el.get("id"):el for el in root.iter() if el.get("id")}
+    parents={e:g for g in root.iter() for e in g}
+    result={}
+    for key in protected:
+        if key not in index:
+            raise ValueError(f"Protected node missing: {key}")
+        node=index[key]
+        ancestors=[]
+        parent=parents.get(node)
+        while parent is not None:
+            ancestors.append(parent)
+            parent=parents.get(parent)
+        if any(e.get("id") in edited for e in [*node.iter(),*ancestors]):
+            raise ValueError(f"Binding edits protected node or ancestor: {key}")
+        h=hashlib.sha256(ET.tostring(node,encoding="utf-8"))
+        h.update(json.dumps([e.attrib for e in ancestors],sort_keys=True).encode())
+        result[key]=h.hexdigest()
+    return result
+
+
+def check_swatches(png, samples):
+    if not samples:
+        return []
+    from PIL import Image,ImageColor
+    result=[]
+    with Image.open(png) as image:
+        rgba=image.convert("RGBA")
+        for sample in samples:
+            x,y=sample["point"]
+            tolerance=sample.get("tolerance",0)
+            if not (0<=x<1 and 0<=y<1 and 0<=tolerance<=255):
+                raise ValueError("Use normalized sample points and an 8-bit channel tolerance")
+            actual=rgba.getpixel((int(x*rgba.width),int(y*rgba.height)))
+            expected=ImageColor.getcolor(sample["color"],"RGBA")
+            if max(abs(a-b) for a,b in zip(actual,expected))>tolerance:
+                raise ValueError(f"Verify visible color at {x},{y} in {png.name}: {actual} vs {expected}")
+            result.append({**sample,"observed_rgba":actual})
+    return result
+
+
+def compare_pixels(source, png, boxes):
+    if not boxes:
+        return []
+    import tempfile,math
+    from PIL import Image,ImageChops
+    with tempfile.TemporaryDirectory() as tmp:
+        original=Path(tmp)/"before.png"
+        preview(source,original)
+        with Image.open(original) as x, Image.open(png) as y:
+            if x.size!=y.size:
+                raise ValueError("Rendered canvas size changed")
+            checks=[]
+            for box in boxes:
+                l,t,r,b=box
+                if not (0<=l<r<=1 and 0<=t<b<=1):
+                    raise ValueError("Use normalized left, top, right, bottom for protected areas")
+                crop=math.floor(l*x.width),math.floor(t*x.height),math.ceil(r*x.width),math.ceil(b*x.height)
+                a=x.crop(crop).convert("RGBA")
+                z=y.crop(crop).convert("RGBA")
+                if any(band.getbbox() for band in ImageChops.difference(a,z).split()):
+                    raise ValueError(f"Changed protected pixels at {box}")
+                checks.append({"box":box,"pixel_box":crop,"rgba_sha256":hashlib.sha256(a.tobytes()).hexdigest()})
+    return checks
 
 
 def build(plan, out):
@@ -135,6 +253,11 @@ def build(plan, out):
         spec["roles"]=json.loads((base/spec["roles_file"]).read_text(encoding="utf-8-sig"))
     used_terms=set()
     plans = {str((base/p["file"]).resolve()) for p in spec["panels"]}
+    stages=spec.get("stages",{})
+    if not isinstance(stages,dict) or any(v not in spec["roles"] for v in stages.values()):
+        raise ValueError("Map each confirmed stage to one existing role")
+    used_stages=set()
+    instances=[]
     for panel in spec["panels"]:
         source = base/panel["file"]
         name = panel["output"]
@@ -144,9 +267,24 @@ def build(plan, out):
         tree = read_svg(source)
         root = tree.getroot()
         binding = []
+        for item in panel["bindings"]:
+            if "stage" in item:
+                stage=item["stage"]
+                if stage not in stages or ("role" in item and stages[stage]!=item["role"]):
+                    raise ValueError(f"Review stage and role for {item['id']}")
+                item["role"]=stages[stage]
+                used_stages.add(stage)
+        counts=Counter(b["stage"] for b in panel["bindings"] if "stage" in b)
+        if "expected_stages" in panel and dict(counts)!=panel["expected_stages"]:
+            raise ValueError(f"Stage counts differ in {name}")
         keys = [item["id"] for item in panel["bindings"]]
         if len(keys) != len(set(keys)):
             raise ValueError("A node may have only one role per panel")
+        protected=lock_nodes(root,panel.get("protected_ids",[]),keys)
+        if "expected_viewbox" in panel:
+            actual=[float(x) for x in re.split(r"[\s,]+",root.get("viewBox","").strip()) if x]
+            if panel["expected_viewbox"]!=actual:
+                raise ValueError(f"Unexpected viewBox in {name}")
         replaced = {b["id"] for b in panel["bindings"] if "asset" in spec["roles"][b["role"]]}
         fingerprint = geometry(root,replaced)
         usage = Counter(b["role"] for b in panel["bindings"])
@@ -175,17 +313,25 @@ def build(plan, out):
                        or (c is not node and c.get("id") in keys) for c in node.iter()):
                     raise ValueError("Only replace an isolated, unlabeled icon group")
                 path = base/role["asset"]
+                digest=hashlib.sha256(path.read_bytes()).hexdigest()
+                if role.get("asset_sha256",digest)!=digest:
+                    raise ValueError(f"Source asset changed for role {item['role']}")
+                role["asset_sha256"]=digest
                 if any(e.tag in (SVG+"text",SVG+"tspan") for e in read_svg(path).iter()):
                     raise ValueError("Use a label-free symbol and bind wording separately")
                 for child in list(node):
                     node.remove(child)
                 node.append(symbol(path, item["box"], "asset-"+item["id"]))
-                record["asset_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                record["asset_sha256"] = digest
             if "replacement" in item:
                 if len(node) or node.tag not in (SVG+"text",SVG+"tspan") or node.text != item["original"]:
                     raise ValueError("Check literal term and select a leaf text or tspan")
                 node.text = item["replacement"]
             binding.append(record)
+            if "stage" in item:
+                instances.append({"input":panel["file"],"output":name,"stage":item["stage"],"id":item["id"],
+                    "role":item["role"],"asset":role.get("asset"),"asset_sha256":record.get("asset_sha256"),
+                    "box":item.get("box")})
         ids = [s.get("id") for s in root.iter() if s.get("id")]
         if len(ids) != len(set(ids)):
             raise ValueError("Duplicate SVG identifiers")
@@ -196,15 +342,35 @@ def build(plan, out):
         saved = read_svg(target)
         if geometry(saved.getroot(),replaced) != fingerprint:
             raise ValueError("Geometry outside the approved icons changed")
+        if lock_nodes(saved.getroot(),protected)!=protected:
+            raise ValueError(f"Protected nodes changed in {name}")
         after = [s.text for s in saved.iter() if s.tag in (SVG+"text",SVG+"tspan")]
         engine = preview(target, target.with_suffix(".png"))
+        checked=compare_pixels(source,target.with_suffix(".png"),panel.get("protected_boxes",[]))
+        swatches=check_swatches(target.with_suffix(".png"),panel.get("samples",[]))
         records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
+                        "protected_nodes":protected,"protected_pixels":checked,"viewBox":root.get("viewBox"),"color_samples":swatches,
                         "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
-                        "role_counts":dict(usage), "geometry_sha256":fingerprint,
+                        "role_counts":dict(usage),"stage_counts":dict(counts), "geometry_sha256":fingerprint,
                         "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
     if used_terms!=set(terms):
         raise ValueError(f"Term targets missing from bindings: {sorted(set(terms)-used_terms)}")
+    coverage=[]
+    for key,rule in spec.get("required_stages",{}).items():
+        if key not in stages:
+            raise ValueError(f"Required stage {key} has no assigned role")
+        matches=[r for r in instances if r["stage"]==key]
+        panels=sorted(set(m["output"] for m in matches))
+        n=rule.get("count")
+        if not matches or (n is not None and n!=len(matches)) or (
+                "panels" in rule and panels!=sorted(rule["panels"])):
+            raise ValueError(f"Review stage coverage for {key}: {len(matches)} instances in {panels}")
+        if rule.get("asset_required") and any(not m["asset_sha256"] for m in matches):
+            raise ValueError(f"Original asset required for {key}")
+        coverage.append({"stage":key,"instances":len(matches),"panels":panels,"role":stages[key]})
     result = {"roles":spec["roles"], "panels":records,"terms_applied":len(used_terms),
+              "checked_stages":coverage,
+              "stages":stages,"stage_instances":instances,"unused_stages":sorted(set(stages)-used_stages),
               "role_counts":dict(sum((Counter(r["role_counts"]) for r in records),Counter()))}
     (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")
@@ -212,4 +378,7 @@ def build(plan, out):
 
 
 if __name__ == "__main__":
-    build(*map(Path,sys.argv[1:]))
+    if sys.argv[1:2]==["inspect"]:
+        inspect_svg(*map(Path,sys.argv[2:]))
+    else:
+        build(*map(Path,sys.argv[1:]))

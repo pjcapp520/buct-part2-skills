@@ -57,6 +57,11 @@ def review(folder, external=None):
     report = {"engine": engine, "deck_sha256": objects["sha256"], "pdf_sha256": digest(target.read_bytes()),
               "pages": []}
     expected = objects["size_emu"]
+    titles=[]
+    for slide in objects["slides"]:
+        titles.append(next((compact(s["text"]) for s in slide["objects"]
+                       if "TITLE" in s.get("placeholder","") and "SUBTITLE" not in s.get("placeholder","")
+                       and s.get("text")),""))
     with pdf.open(target) as doc:
         if len(doc) != len(objects["slides"]):
             raise ValueError(f"Export has {len(doc)} pages, expected {len(objects['slides'])}")
@@ -64,17 +69,28 @@ def review(folder, external=None):
             preview = folder / f"slide-{i+1:02}.png"
             page.get_pixmap(matrix=pdf.Matrix(1.6, 1.6), alpha=False).save(str(preview))
             body = page.get_text()
+            normalized=compact(body)
+            title=titles[i]
+            misplaced=[j+1 for j,h in enumerate(titles) if j!=i and h!=title and len(h)>=8 and h in normalized]
+            if title and title not in normalized and misplaced:
+                raise ValueError(f"Check PDF page order at page {i+1}. Possible source slides {misplaced}")
             spans = [s for block in page.get_text("dict",flags=0)["blocks"]
                      for line in block.get("lines",[]) for s in line["spans"] if s["text"].strip()]
             tiny = [list(s["bbox"]) for s in spans if s["size"]<12]
             bounds = [list(s["bbox"]) for s in spans if not page.rect.contains(pdf.Rect(s["bbox"]))]
             absent, outside = [], []
             missing_cells = []
+            position_checks=[]
             for shape in objects["slides"][i]["objects"]:
                 if shape.get("text") and compact(shape["text"]) not in compact(body):
                     absent.append(shape["id"])
                 if shape.get("box"):
                     x, y, w, h = shape["box"]
+                    if shape.get("text") and shape.get("text").strip():
+                        clip=pdf.Rect(x*page.rect.width-3,y*page.rect.height-3,
+                                      (x+w)*page.rect.width+3,(y+h)*page.rect.height+3)
+                        if compact(shape["text"]) not in compact(page.get_text(clip=clip)):
+                            position_checks.append(shape["id"])
                     if min(x, y) < -.001 or max(x+w, y+h) > 1.001:
                         outside.append(shape["id"])
                 for r,row in enumerate(shape.get("table",[])):
@@ -82,6 +98,8 @@ def review(folder, external=None):
                         if cell and compact(cell) not in compact(body):
                             missing_cells.append([shape["id"],r,c])
             report["pages"].append({"page": i+1, "preview": preview.name,
+                "check_text_position_ids":position_checks,
+                "title_matches_pdf":title in normalized if title else None,
                 "preview_sha256":digest(preview.read_bytes()),"verify_table_cells":missing_cells,
                 "review_overlaps":list(overlaps(objects["slides"][i]["objects"])),
                 "small_text_under_12pt":tiny,"text_outside_page":bounds,

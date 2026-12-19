@@ -5,7 +5,26 @@ description: 把已有学术演示稿和论文证据映射到另一套真实母�
 
 # 跨模板迁移与版式核验
 
-先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+为每个源页列出必须继承的内容和必须放弃的旧版式属性。实际读取目标母版的标题、装饰、安全区和占位符，再按语义匹配。先迁移最拥挤的页面，检验字号、原图比例和阅读顺序后再迁移其他页。逐页对照源图、目标模板和实际导出。
+
+## 从原稿逐个清点到目标模板
+
+对照 source.json，给每个源页顶层对象分配去向。纯迁移对象优先写 kind=native、from_page 和 from_id。改写或合并文字的目标对象另加 `"source_objects":[[2,7],[2,9]]`，数字分别表示源页和实际对象 ID。拆页时让同一来源指向多个目标。只在工单允许时省略对象，并在计划根层 omissions 中列出 page、id 与非空 reason。
+
+最后一轮在计划根层启用 `"require_coverage":true`。读 source-coverage.json，核对总数等于已映射加已说明省略的数量。exact_fields 表示已按回读值核对指定属性，review_wording 为真时逐字检查改写。核对裁切、旋转、链接、动画、组内子对象及页脚。标题超长先换成同一母版的宽标题版式，再按语义换行。保持示意图纵横比，避免在宽屏上直接拉伸 4∶3 原稿。
+
+## 开始工作
+
+以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+
+```sh
+S=/skills/weekly-skill
+mkdir -p /app/work /app/output
+cd /app/work
+python "$S/check_case.py" /input/case.json --plan worklist.json
+```
+
+在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
 
 ## 先测两套版式，再迁移
 
@@ -80,12 +99,21 @@ build 写出 presentation.pptx、content-map.json 和 objects.json，并回读�
 
 迁移练习在示例计划增加 `"source":"demo/presentation.pptx"`，以另一份真实目标模板替换 template，重新 inspect 后调整 layout 和 slot 并输出到 demo2。示例预期为来源主张一致、版式链指向目标母版，按页核对实际结果。
 
-## 运行与核验
+## 数值和布局如何复核
 
-安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
+若材料含可靠的 CSV 或 TSV，计划根层可加入 "tables":{"obs":{"file":"readings.csv"}}。图表或表格对象加入 "cells":{"source":"obs","records":[1,2],"columns":["Batch","Reading"]}。数据记录从表头后第 1 条起，列按指定顺序排列。图表首列作为类别，其他列需为能保留精度的有限数。表格原样保留数字字串。文本或单格修改只选一格，prefix 和 suffix 可补充获准的文字与单位。修改图表时用 chart_values 保留 before 条件。已写入的文字或数据与选中值冲突时先回查输入。
 
-在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+核对 cell-sources.json 与 evidence.json。saved_value_match 表示保存后回读的目标字段与选取的源值相符。对新建、替换数据和原生迁入的类别图，workbook-checks.json 还核对了嵌入式单表 XLSX 的类别、系列名称与值。遇到外部链接、复杂公式或多层类别时，保留源件并另做针对性处理。指标含义、单位和论断需另行核实。
 
-## 交付前的最后一次检查
+layout-audit.json 中的 delta_xywh 对照原版式框，within_slot 为空表示没有可比较的框。按实际工单和预览判断偏移。真实 PDF 导出后检查 title_matches_pdf 和 check_text_position_ids，页序、缺字、裁切和跨框要逐项回看。
 
-先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。
+## 回读与交付
+
+把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
+
+```sh
+python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
+python "$S/check_case.py" /input/case.json /app/output
+```
+
+第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。

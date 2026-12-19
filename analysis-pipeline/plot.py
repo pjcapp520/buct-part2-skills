@@ -10,7 +10,7 @@ from matplotlib import font_manager
 import numpy as np
 import pandas as pd
 from PIL import Image
-from source import read_table, write_json
+from source import read_table, write_json, pairing
 
 PALETTE = ["#0072B2", "#D55E00", "#008462", "#894799", "#9A6700", "#333333"]
 MARKERS = ["o", "^", "s", "D", "v", "X"]
@@ -19,12 +19,13 @@ MARKERS = ["o", "^", "s", "D", "v", "X"]
 def render(frame, cfg, out, prior_missing=0):
     group, x, y = cfg.get("group"), cfg.get("x"), cfg["value"]
     mode = cfg["plot"]
-    if mode not in ("scatter", "distribution", "trend"):
-        raise ValueError("Use scatter, distribution or trend")
-    required = [y] + ([x] if mode != "distribution" else []) + ([group] if group else [])
+    if mode not in ("scatter", "distribution", "trend", "paired"):
+        raise ValueError("Use scatter, distribution, trend or paired")
+    categorical=mode in ("paired","distribution")
+    required = [y] + ([x] if not categorical else []) + ([group] if group else [])
     if not pd.api.types.is_numeric_dtype(frame[y]):
         raise ValueError("Declare the y field in numeric and verify the measurement unit")
-    if mode != "distribution" and not (pd.api.types.is_numeric_dtype(frame[x]) or
+    if not categorical and not (pd.api.types.is_numeric_dtype(frame[x]) or
             pd.api.types.is_datetime64_any_dtype(frame[x])):
         raise ValueError("Provide a numeric or dated horizontal axis, not lexicographically sorted strings")
     if not frame.index.is_unique or {"_series","_mark_x"} & set(frame):
@@ -36,6 +37,15 @@ def render(frame, cfg, out, prior_missing=0):
     levels = [str(k) for k in cfg.get("order", obs["_series"].unique())]
     if not 1 <= len(levels) <= 6 or len(set(levels)) != len(levels) or set(obs["_series"]) != set(levels):
         raise ValueError("Use 1–6 explicit series per panel, with a complete unique order")
+    connections=[]
+    if mode=="paired":
+        if len(levels)!=2 or cfg.get("design")!="paired" or not group or not cfg.get("pair_id"):
+            raise ValueError("Use two conditions, paired design and a pair_id column")
+        wide,locations=pairing(frame,cfg)
+        pairs=wide[levels].dropna()
+        if pairs.empty:
+            raise ValueError("No complete pairs. Show the two sets separately and report missingness.")
+        connections=[[locations[k,levels[0]],locations[k,levels[1]]] for k in pairs.index]
     summary = cfg.get("summary","median_iqr")
     if summary not in ("median_iqr","mean_ci"):
         raise ValueError("Unknown summary type")
@@ -65,6 +75,10 @@ def render(frame, cfg, out, prior_missing=0):
             raise ValueError("Nonpositive observations cannot use a log axis")
         ax.set_yscale("log")
     counts = {}
+    if mode=="paired":
+        ax.plot([0,1],pairs.to_numpy(float).T,color="#667584",linewidth=.8,alpha=.56,zorder=1)
+        ax.set_xlim(-.22,1.22)
+        obs["_paired"]=obs.index.to_series().astype(str).isin({i for pair in connections for i in pair})
     summaries = []
     gaps = {}
     rng = np.random.default_rng(213)
@@ -75,7 +89,13 @@ def render(frame, cfg, out, prior_missing=0):
         summaries.append({"series":name, "n":len(part), "q1":q1, "median":median, "q3":q3,
                           "min":part[y].min(), "max":part[y].max()})
         color = PALETTE[i]
-        if mode == "distribution":
+        if mode=="paired":
+            for flag in (True,False):
+                values=part.loc[part["_paired"].eq(flag),y]
+                if len(values):
+                    ax.scatter(np.full(len(values),i),values,marker=MARKERS[i],s=22,
+                               facecolor=color if flag else "white",edgecolor=color,zorder=3)
+        elif mode == "distribution":
             xpos = i + rng.uniform(-.18, .18, size=len(part))
             obs.loc[part.index, "_mark_x"] = xpos
             ax.scatter(xpos, part[y], s=10, marker=MARKERS[i], c=color, alpha=.62, linewidths=0)
@@ -103,7 +123,7 @@ def render(frame, cfg, out, prior_missing=0):
         else:
             ax.scatter(part[x], part[y], s=15, marker=MARKERS[i], c=color, alpha=.72,
                        edgecolors="none", label=name)
-    if mode == "distribution":
+    if categorical:
         ax.set_xticks(range(len(levels)), labels=levels)
     elif group:
         ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
@@ -112,6 +132,18 @@ def render(frame, cfg, out, prior_missing=0):
     if cfg.get("title"):
         ax.set_title(cfg["title"], loc="left", pad=10, fontsize=11)
     fig.canvas.draw()
+    renderer=fig.canvas.get_renderer()
+    collisions=[]
+    for axis,ticks in [("x",ax.get_xticklabels()),("y",ax.get_yticklabels())]:
+        ticks=[t for t in ticks if t.get_visible() and t.get_text().strip()]
+        for left,right in zip(ticks,ticks[1:]):
+            if left.get_window_extent(renderer).overlaps(right.get_window_extent(renderer)):
+                collisions.append([axis,left.get_text(),right.get_text()])
+    coords=["_series",y] if categorical else [x,y]
+    repeats=int(obs.duplicated(coords,keep=False).sum()) if mode!="distribution" else 0
+    if cfg.get("strict_labels") and collisions:
+        plt.close(fig)
+        raise ValueError(f"Overlapping tick labels. Widen or split the figure and recheck {collisions[:3]}")
     bounds = fig.get_tightbbox(fig.canvas.get_renderer())
     w, h = fig.get_size_inches()
     clipped = bounds.xmin < 0 or bounds.ymin < 0 or bounds.xmax > w or bounds.ymax > h
@@ -119,14 +151,22 @@ def render(frame, cfg, out, prior_missing=0):
         fig.savefig(out / f"figure.{ext}", dpi=cfg.get("dpi", 360), facecolor="white")
     plt.close(fig)
     pd.DataFrame(summaries).to_csv(out / "series.csv", index=False)
-    obs[required + ["_series"] + (["_mark_x"] if mode == "distribution" else [])].to_csv(
+    extra=["_paired"] if mode=="paired" else (["_mark_x"] if mode=="distribution" else [])
+    obs[required + ["_series"] + extra].to_csv(
         out / "marks.csv", index=True, index_label="source_index")
     with Image.open(out / "figure.png") as im:
         im.load()
         verified = {"pixels": list(im.size), "dpi": im.info.get("dpi")}
+        if cfg.get("grayscale_preview"):
+            im.convert("L").save(out/"grayscale.png")
+            verified["grayscale_preview"]="grayscale.png"
     encoding = {"distribution": "Horizontal jitter only. Dark bars show median and interquartile range.",
                 "trend": "Lines break at recorded x values with missing responses. Unrecorded times are unknown.",
                 "scatter": "One mark per included observation. Coincident marks can overlap."}
+    if mode=="paired":
+        encoding["paired"]=(f"Lines link {len(connections)} complete pairs. "
+                            f"Open markers indicate {len(obs)-2*len(connections)} unpaired observations. "
+                            "Coincident points may overlap.")
     if summary=="mean_ci":
         encoding["distribution"]=(f"Jittered observations. Open diamonds mark group means. "
                                   f"Bars show pointwise {level:.1%} Student t intervals around each mean.")
@@ -139,8 +179,11 @@ def render(frame, cfg, out, prior_missing=0):
     caption += f" Omitted for missing fields: {omitted}."
     if log:
         caption += " Vertical axis uses a logarithmic scale."
+    if repeats:
+        caption+=f" {repeats} observations share coordinates with another point."
     (out / "caption.txt").write_text(caption, encoding="utf-8")
-    return {"n": counts, "omitted": omitted, "possible_clipping": bool(clipped),
+    return {"n": counts, "omitted": omitted,"connected_indices":connections,"possible_clipping": bool(clipped),
+            "overlapping_ticks":collisions,"observations_at_shared_coordinates":repeats,
             "missing_y_at_x": gaps, "font": font, "matplotlib": matplotlib.__version__, **verified}
 
 

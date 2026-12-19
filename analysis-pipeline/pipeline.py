@@ -6,9 +6,45 @@ import hashlib
 import sys
 from pathlib import Path
 
-from source import read_table, write_json
+from source import read_table, write_json, pairing
 from contrasts import analyze, export_contrasts
 from plot import render
+
+
+def verify(out):
+    with (out/"audit.json").open(encoding="utf-8") as stream:
+        audit=json.load(stream)
+    for name,digest in audit["sha256"].items():
+        path=out/name
+        if Path(name).name!=name or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
+            raise ValueError(f"Missing or changed artifact {name}. Regenerate from the recorded input.")
+    def read(name):
+        with (out/name).open(encoding="utf-8",newline="") as stream:
+            return list(csv.DictReader(stream))
+    selected={int(r["_row"]):r for r in read("analysis.csv")}
+    dropped={int(r["_row"]) for r in read("missing-fields.csv")}
+    if (set(selected)&dropped or (set(selected)|dropped)!=set(range(1,audit["raw"]+1))
+            or len(selected)!=audit["included"] or len(dropped)!=audit["excluded"]):
+        raise ValueError("Source records missing or counted twice across the saved tables")
+    group,value=audit["group"],audit["value"]
+    marks=read("marks.csv")
+    for mark in marks:
+        i=int(mark["source_index"])+1
+        if i not in selected or (selected[i][group],selected[i][value])!=(mark["_series"],mark[value]):
+            raise ValueError(f"Reconcile plotted label and measurement at record {i}")
+    if sorted(int(mark["source_index"])+1 for mark in marks)!=sorted(selected):
+        raise ValueError("Reconcile plotted records")
+    stats=json.loads((out/"statistics.json").read_text(encoding="utf-8"))
+    comparisons=read("contrasts.csv")
+    if len(comparisons)!=len(stats.get("comparisons",[])):
+        raise ValueError("Saved contrast count differs")
+    for row,comp in zip(comparisons,stats.get("comparisons",[])):
+        if [row["first"],row["second"]]!=comp["first_minus_second"]:
+            raise ValueError("Saved contrast direction differs")
+        for field in ("p","p_holm"):
+            if row[field]!=(str(comp[field]) if comp.get(field) is not None else ""):
+                raise ValueError(f"Saved {field} differs from statistics")
+    return {"records":audit["raw"],"plotted":len(marks),"comparisons":len(comparisons),"verified_files":len(audit["sha256"])}
 
 
 def run(cfg, out):
@@ -26,8 +62,11 @@ def run(cfg, out):
             selection.loc[repeated].to_csv(out / "key-conflicts.csv", index=False)
             raise ValueError("Resolve key conflicts with the stated precedence rule and rerun")
     fields = [cfg["group"], cfg["value"]]
-    if cfg["plot"] != "distribution":
+    if cfg["plot"] not in ("distribution","paired"):
         fields.append(cfg["x"])
+    pair_population=None
+    if cfg.get("design")=="paired":
+        pair_population,_=pairing(data,cfg)
     keep = selection[fields].notna().all(axis=1) & selection[cfg["group"]].astype(str).str.strip().ne("")
     dropped = selection.loc[~keep].copy()
     dropped["_missing_fields"] = ["|".join(k for k in fields if selection[k].isna()[i]
@@ -43,9 +82,28 @@ def run(cfg, out):
     stats["population"]["basis"]="analysis.csv after complete-case selection"
     stats["population"]["raw_rows"]=len(data)
     stats["population"]["excluded_records"]=dropped["_row"].tolist()
+    stats["population"]["raw_missing_endpoint_by_group"]={str(k):int(v) for k,v in
+        data[cfg["value"]].isna().groupby(data[cfg["group"]],dropna=False).sum().items()}
+    if pair_population is not None:
+        p=stats["pairing"]
+        p["raw_ids_with_condition"]=len(pair_population)
+        p["raw_missing_all_endpoints"]=int(pair_population.isna().all(axis=1).sum())
+        p["ids_without_any_included_row"]=len(pair_population)-p["observed_ids"]
+        p["basis"]="analysis.csv except raw_* and ids_without_any_included_row"
+        if p["ids_without_any_included_row"]<p["raw_missing_all_endpoints"]:
+            raise ValueError("Selected pair counts exceed observed respondents")
     write_json(out / "statistics.json", stats)
     export_contrasts(stats,out/"contrasts.csv")
     plot = render(data, cfg, out)
+    if cfg["plot"]=="paired":
+        level_order=list(stats["summaries"])
+        for comp in stats.get("comparisons",[]):
+            first,second=comp["first_minus_second"]
+            pairs={tuple(p) for p in comp["complete_row_indices"]}
+            if first!=level_order[0]:
+                pairs={(b,a) for a,b in pairs}
+            if pairs!=set(map(tuple,plot["connected_indices"])):
+                raise ValueError(f"Paired plot and {first}/{second} comparison contain different records")
     n = {k: r["n"] for k, r in stats["summaries"].items()}
     if (n != plot["n"] or sum(n.values()) + excluded != len(data)
             or plot["omitted"] != excluded or stats["excluded_missing"] != excluded):
@@ -67,7 +125,7 @@ def run(cfg, out):
     checks = {"input_sha256":audit["sha256"], "sha256":digests, "plotted_means":means,
               "raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
               "groups": n, "export": plot}
-    write_json(out / "audit.json", checks)
+    checks.update(group=cfg["group"],value=cfg["value"])
     lines = [f"# {cfg['ylabel']} by {cfg['group']}", "",
              f"Source {audit['source']} ({len(data)} records). Complete on {fields}: {len(analysis)}.",
              "", "| Group | n | Mean | Sample SD | Median |", "|---|---:|---:|---:|---:|"]
@@ -76,6 +134,12 @@ def run(cfg, out):
         safe = label.replace("|",r"\|").replace("\n"," ")
         lines.append(f"| {safe} | {s['n']} | {s['mean']:.5g} | {sd} | {s['quartiles'][1]:.5g} |")
     lines += ["", "![Measurements](figure.png)", (out / "caption.txt").read_text(encoding="utf-8")]
+    if pair_population is not None:
+        lines += ["", f"{p['raw_ids_with_condition']} IDs with a condition, "
+                     f"{p['raw_missing_all_endpoints']} with no endpoint, "
+                     f"{p['observed_ids']} with any included row, "
+                     f"{p['complete_all_groups']} complete across all displayed groups. "
+                     "Group summaries use available observations. Each contrast uses matched pairs only."]
     if stats.get("omnibus"):
         o = stats["omnibus"]
         if "H" in o:
@@ -100,6 +164,12 @@ def run(cfg, out):
             continue
         lines.append(f"{label} = {r['mean_difference']:.5g} {stats.get('unit') or ''}, "
                      f"CI [{lo:.5g}, {hi:.5g}], p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
+    if stats.get("practical_margin"):
+        m=stats["practical_margin"]
+        lines += ["",f"Prespecified margin ±{m['magnitude']} {m['unit']} ({m['source']}). {m['scope']}"]
+        for comp in stats["comparisons"]:
+            a,b=comp["first_minus_second"]
+            lines.append(f"- {a} − {b} — "+comp["pointwise_vs_margin"].replace("_"," "))
     lines += ["",f"Excluded {excluded} records. See missing-fields.csv for source record numbers and reasons.",
               f"Input SHA-256 {audit['sha256']}."]
     if "lookup" in audit:
@@ -108,9 +178,18 @@ def run(cfg, out):
                   f"Unmatched rows = {len(join['unmatched_rows'])}. Unused lookup keys = {join['unused_lookup_keys']}.",
                   f"Lookup SHA-256 {join['input']['sha256']}."]
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    for name in ("import.json","report.md","figure.png","figure.pdf","figure.svg","caption.txt"):
+        digests[name]=hashlib.sha256((out/name).read_bytes()).hexdigest()
+    if plot.get("grayscale_preview"):
+        digests["grayscale.png"]=hashlib.sha256((out/"grayscale.png").read_bytes()).hexdigest()
+    write_json(out/"audit.json",checks)
+    write_json(out/"verification.json",verify(out))
     print(checks)
 
 
 if __name__ == "__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="--verify":
+        print(verify(Path(sys.argv[2])))
+        sys.exit(0)
     plan, dest = map(Path, sys.argv[1:])
     run(json.loads(plan.read_text(encoding="utf-8-sig")), dest)

@@ -5,7 +5,28 @@ description: 按数据字典和逐指标单位规则清洗科研汇总表，保�
 
 # 科研汇总表的逐格清洗与追溯
 
-先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先写出各列单位、缺失码、重复键与保留规则。选一条临界值和一条常规值手算，再批量执行。把原表、修复值、未决记录和每列分母连到同一条源记录。
+
+单位混在数值里时只对经确认的列设 "embedded_unit":true。目标单位和 units 字典用同一套记号，匹配最长已知后缀。单位列与单元格冲突会记为 unit_conflict。全角十进制数可以解析，上标、脚注和无法说明的数量级逐一回看，不将 10³ 读成 103。qc.json 的 duplicate_details.numeric_agreement 反映同键同字段换算后的数值关系，数值相同不代表同一观察。
+
+## 判定重复记录前先确认指标相同
+
+长表中的一个样本可以有多个指标。对同一个键的不同指标，哪怕数值与单位完全一致，numeric_agreement 也会写为 different_metrics。先查工单是否要求把指标加入业务键。对被判为同一指标的记录，仍须另核时间点、分组、分母、干预和原始来源，不能仅按数字去重。
+
+回读 qc.json 中的 reread，unchanged_records 应等于原数据记录数，fields_checked 应等于记录数乘本次指定字段数，quality_groups 应等于质量表分层数。程序对照落盘表中的每个原字段、规范值、单位、状态和分类计数。表结构变动后从只读来源重跑。
+
+## 开始工作
+
+以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+
+```sh
+S=/skills/weekly-skill
+mkdir -p /app/work /app/output
+cd /app/work
+python "$S/check_case.py" /input/case.json --plan worklist.json
+```
+
+在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
 
 ## 从工单建立可逆规则
 
@@ -37,12 +58,13 @@ description: 按数据字典和逐指标单位规则清洗科研汇总表，保�
 {"keys":["id"],"fields":{"mass":{"unit_column":"u","target":"g","units":{"mg":["0.001","0"]},"missing":{"":"missing","ND":"undetected"},"min":0}}}
 ```
 
-## 运行与核验
+## 回读与交付
 
-安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
+把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
 
-在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+```sh
+python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
+python "$S/check_case.py" /input/case.json /app/output
+```
 
-## 交付前的最后一次检查
-
-先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。
+第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。

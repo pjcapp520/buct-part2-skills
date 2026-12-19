@@ -15,8 +15,32 @@ def text(raw):
     return unicodedata.normalize("NFKC", raw).strip().replace("−", "-")
 
 
+def numeric_text(raw):
+    """Fold full-width ASCII only. In particular, 10³ must never be read as 103."""
+    return "".join(chr(ord(ch)-0xfee0) if "！"<=ch<="～" else ch
+                   for ch in raw.strip()).replace("−","-")
+
+
+def split_measurement(raw, declared, rule):
+    value=numeric_text(raw)
+    if value in rule.get("missing",{"":"missing"}) or not rule.get("embedded_unit"):
+        return value,declared,"",None
+    units={text(rule["target"]),*rule.get("units",{})}
+    for suffix in sorted(units-{""},key=len,reverse=True):
+        # Count actual characters, including micro symbols, without converting exponents.
+        if len(value)<=len(suffix) or text(value[-len(suffix):])!=suffix:
+            continue
+        part=value[:-len(suffix)].strip()
+        if not re.fullmatch(r"(?:<=|>=|[<>≤≥])?\s*[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?",part):
+            continue
+        if declared and declared!=suffix:
+            return part,declared,suffix,"unit_conflict"
+        return part,suffix,suffix,None
+    return value,declared,"",None
+
+
 def measure(raw, unit, rule):
-    value = text(raw)
+    value = numeric_text(raw)
     statuses = rule.get("missing", {"": "missing"})
     if value in statuses:
         return "", statuses[value]
@@ -73,7 +97,8 @@ def run(source, rules, out):
             for section in ("units", "missing"):
                 if section in rule:
                     mapping = rule[section]
-                    rule[section] = {text(k):v for k,v in mapping.items()}
+                    normalize = numeric_text if section=="missing" else text
+                    rule[section] = {normalize(k):v for k,v in mapping.items()}
                     if len(mapping) != len(rule[section]):
                         raise ValueError(f"Ambiguous {section} after normalization")
     with source.open(encoding=cfg.get("encoding", "utf-8-sig"), newline="") as stream:
@@ -106,14 +131,17 @@ def run(source, rules, out):
             rule = spec.get("metrics", {}).get(metric) if "metrics" in spec else spec
             raw_unit = row[spec["unit_column"]] if "unit_column" in spec else spec.get("source_unit", "")
             unit = text(raw_unit)
-            val, flag = measure(row[col], unit, rule) if rule else ("", "unknown_metric")
+            val,flag,embedded,part="","unknown_metric","",row[col]
+            if rule:
+                part,unit,embedded,error=split_measurement(row[col],unit,rule)
+                val,flag=("",error) if error else measure(part,unit,rule)
             retained[col+"__value"] = val
             retained[col+"__unit"] = rule["target"] if rule else ""
             retained[col+"__qc"] = flag
             qualifier,limit="",""
-            if flag=="censored":
-                qualifier=re.match(r"(?:<=|>=|[<>≤≥])",text(row[col]))[0]
-                threshold=text(row[col])[len(qualifier):].strip()
+            if flag=="censored" and re.match(r"(?:<=|>=|[<>≤≥])",part):
+                qualifier=re.match(r"(?:<=|>=|[<>≤≥])",part)[0]
+                threshold=part[len(qualifier):].strip()
                 if threshold:
                     bound,quality=measure(threshold,unit,rule)
                     if quality in ("converted","valid"):
@@ -123,15 +151,27 @@ def run(source, rules, out):
             observed.append(dict(record=i, key=key, column=col, metric=metric, raw=row[col],
                                  raw_unit=raw_unit, unit=unit, normalized=val, target=rule["target"] if rule else "",
                                  status=flag, key_complete=all(key),qualifier=qualifier,
-                                 normalized_limit=limit,iqr_review=False))
+                                 normalized_limit=limit,embedded_unit=embedded,iqr_review=False))
         cleaned.append(retained)
     duplicates = [v for v in groups.values() if len(v) > 1]
     conflict_log = []
     for group_id, ids in enumerate(duplicates, 1):
         variants = [rows[i-1] for i in ids]
         differences = [col for col in headers if len({r[col] for r in variants}) > 1]
+        agreement={}
+        for col in cfg["fields"]:
+            vals=[cleaned[i-1][col+"__value"] for i in ids]
+            units={cleaned[i-1][col+"__unit"] for i in ids}
+            key_field=cfg["fields"][col].get("metric_column")
+            if key_field and len({text(rows[i-1][key_field]) for i in ids})>1:
+                agreement[col]="different_metrics"
+            elif len(units)!=1 or "" in vals:
+                agreement[col]="unresolved"
+            else:
+                agreement[col]="equivalent" if len(set(map(Decimal,vals)))==1 else "conflicting"
         conflict_log.append({"group":group_id, "records":ids, "varying_fields":differences,
-                             "type":"different_raw_values" if differences else "exact_repeat"})
+                             "type":"different_raw_values" if differences else "exact_repeat",
+                             "numeric_agreement":agreement})
         for i in ids:
             cleaned[i-1]["_duplicate_group"] = group_id
     strata=defaultdict(list)
@@ -193,6 +233,32 @@ def run(source, rules, out):
                                  "duplicate_group":dup,"reasons":"|".join(reasons)})
                 exceptions+=1
     report["review_cells"]=exceptions
+    def reread(name):
+        with (out/name).open("r",newline="",encoding="utf-8") as f:
+            return list(csv.DictReader(f,strict=True))
+    saved=reread("cleaned.csv")
+    ledger=reread("cells.csv")
+    if len(saved)!=len(rows) or len(ledger)!=len(observed):
+        raise ValueError("Saved table lost records")
+    for number,(raw,after) in enumerate(zip(rows,saved),1):
+        if after["_source_record"]!=str(number) or any(raw[k]!=after[k] for k in headers):
+            raise ValueError(f"Source record {number} changed")
+    recomputed=defaultdict(Counter)
+    for item in ledger:
+        i=int(item["record"])-1
+        col=item["column"]
+        row=saved[i]
+        if ((item["raw"],item["normalized"],item["target"],item["status"])!=
+                (row[col],row[col+"__value"],row[col+"__unit"],row[col+"__qc"])):
+            raise ValueError(f"Saved field mismatch at record {i+1}, {col}")
+        recomputed[col,item["metric"],item["target"]][item["status"]]+=1
+    for quality in reread("quality.csv"):
+        totals=recomputed.pop((quality["column"],quality["metric"],quality["unit"]))
+        if dict(totals)!=json.loads(quality["status_counts"]) or sum(totals.values())!=int(quality["records"]):
+            raise ValueError("Quality count mismatch")
+    if recomputed or len(reread("exceptions.csv"))!=exceptions:
+        raise ValueError("Check quality and exception records")
+    report["reread"]={"unchanged_records":len(saved),"fields_checked":len(ledger),"quality_groups":len(summaries)}
     report["table_sha256"]={n:hashlib.sha256((out/n).read_bytes()).hexdigest()
                        for n in ("cells.csv","cleaned.csv","quality.csv","exceptions.csv")}
     (out / "qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

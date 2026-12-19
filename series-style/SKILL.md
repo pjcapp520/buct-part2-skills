@@ -5,7 +5,31 @@ description: 依据已有图稿、指定素材与样式参考，统一科研系�
 
 # 系列图的受控素材复用
 
-先读 /input/case.json、task.md 和实际材料，列出输出合同的原始字段、类型、文件名和核验方式。下文 S 指向 /skills/weekly-skill，命令在 /app/work 下运行。以案例的文件名、单位和提交结构为准。
+先在最复杂的一张图上确认同类对象、科学含义和原稿中不可变的区域。冻结获准的素材、角色表和术语后，处理其余图并尝试复用到新增图。对照各图的对象数、朝向、图例和边的起止，独立检查缩小后的版面。
+
+保护项写进 panel。protected_ids 为不能变更的元素 ID，父组样式与子节点也一并锁定。expected_viewbox 为原稿的四个数。可加 "protected_boxes":[[0.05,0.8,0.3,0.98]]，按渲染画布宽高比例给出左、上、右、下，需有 Pillow。对照原稿和成品的 RGBA 像素，检查 asset-map.json 的 protected_nodes 与 protected_pixels。遇到冲突应先调整绑定和素材框，保留原来的保护范围。
+
+## 把素材落实到阶段，再做一次新增图复用
+
+跨图总数相同也可能放错阶段。按工单给根层设置 required_stages，例如在两个输出面板中各有一个概览图标时用 {"overview":{"count":2,"panels":["one.svg","two.svg"],"asset_required":true}}。逐图还要核对 expected_stages。对照 asset-map.json 中的 checked_stages、源素材摘要和每个图标的实际渲染位置。
+
+1. 先读实际 style.json、图册和素材分配表。若无元素 ID，运行 `python "$S/series.py" inspect in.svg work.svg parts.json`。工作副本补齐稳定 ID，清单保留文字、父组、局部属性及原稿摘要。作用域、方向和连接要回看原图。若原稿已有 ID，可直接使用。用工作副本时，术语 CSV 的 file 同步写成工作文件名。
+2. 显式写出每一阶段对应的角色。示意计划片段为 `"stages":{"overview":"mark"}`，角色 mark 在 roles 中绑定原素材。对象写 `{"id":"icon-a","stage":"overview","box":[10,12,40,40]}`，box 以所在组的局部坐标表示左上角及宽高。panel 的 expected_stages 可填写逐阶段精确数量。若原表给了摘要，在角色中填写 asset_sha256。保留指定素材的原始轮廓、色值与比例。将 stage_instances 的逐个源图、对象、阶段、角色、素材摘要和目标范围映射到实际交付字段。逐个解释 unused_stages。
+3. 生成首批后把 style.json 与 asset-map.json 里的 stages 一起复用到新增或替换图。绑定角色与素材的规则只维护一份，每张图独立确定框和个数。新素材摘要不符先查版本。检查上一批每个同名角色的线宽、字号、方向和图例。
+4. 渐变、滤镜及遮罩优先用 resvg-py 或实际支持该效果的编辑器。可在独立环境运行 `python -m pip install resvg-py Pillow`。已验证 resvg-py 0.5.0。没有相容渲染器时保留 SVG 并注明待导出，不能用错误预览充当成品。按实际参考稿在 panel 添加采样，如 `"samples":[{"point":[0.2,0.4],"color":"#387d83","tolerance":2}]`。坐标为画布宽高比例，选内部平坦区域，tolerance 为各通道最大差。核对 color_samples 后仍需目视确认渐变、文字、连接和构图。
+
+## 开始工作
+
+以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+
+```sh
+S=/skills/weekly-skill
+mkdir -p /app/work /app/output
+cd /app/work
+python "$S/check_case.py" /input/case.json --plan worklist.json
+```
+
+在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
 
 ## 先锁定科学结构
 
@@ -40,12 +64,13 @@ asset-map.json 记录角色计数、替换范围、产物摘要和几何摘要�
 {"roles":{"edge":{"style":{"stroke":"#36425a","stroke-width":2}}},"panels":[{"file":"a.svg","output":"a-out.svg","bindings":[{"id":"edge","role":"edge"}]},{"file":"b.svg","output":"b-out.svg","bindings":[{"id":"edge","role":"edge"}]}]}
 ```
 
-## 运行与核验
+## 回读与交付
 
-安装目录记作 `S=/skills/weekly-skill`。启动时先建 `/app/work`、`/app/output`，读 `/input/case.json`、任务文件（通常为 `/input/task.md`）、`environment/resources.yaml` 和实际附件。运行 `python "$S/check_case.py" /input/case.json` 核对合同与清单。以任务和源文件为准，逐项记录文件名、类型、规定值及完成证据。清单哈希不符时核对版本，将受影响结果标为待核实。输入只读，中间件放工作目录。以下示例在独立临时目录演示接口。
+把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
 
-在 900 秒、64 次请求内先产出可复核的核心文件，再迭代。结果文件放 `/app/output`。按原始 `output_contract` 填写 `result.json` 的每一个顶层字段，保留 `case_id` 原值、规定类型和路径。例子字段不能覆盖正式合同。状态、来源定位、方法、修改记录、假设、未解决项写入合同指定位置，必要时另附记录。区分缺材料、证据不足、执行失败，给具体影响和恢复动作。阶段失败先保存已验证的部分，未测项目标为未知。用严格 JSON，禁止重复键与非有限数。最终运行 `python "$S/check_case.py" /input/case.json /app/output`。检查器核对 case_id、必填项、已识别的嵌套类型、枚举、数组长度和显式 path 文件。按报告中的字段位置逐项修复。复杂 JSON Schema、非标准约定、文件可用性和科研内容仍须人工对照。
+```sh
+python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
+python "$S/check_case.py" /input/case.json /app/output
+```
 
-## 交付前的最后一次检查
-
-先照原合同制作 /app/work/draft.json，填入真实结论、证据、限制和其余必填项。运行 python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json。它仅补入原始 case_id 和合同中 type 为 path、value 指向已有成品的必填路径，保留已填字段。验证通过后才替换 result.json。失败时修复草稿或实物，检查遗留旧结果。文件头与 Office 包结构检查只能识别部分损坏，需另做真实读取和内容复核。合同形式不同或未提供时按 task.md 自行编写结果，禁止用示例或猜测填补证据。
+第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。

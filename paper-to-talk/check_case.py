@@ -174,21 +174,69 @@ def finalize(case, out, draft):
     check(case,out)
 
 
-def inspect(path, case):
+def checklist(spec, field, required):
+    """Keep the original field names, including optional parents and array contexts."""
+    if not isinstance(spec,dict):
+        spec={"type":spec} if isinstance(spec,str) else {}
+    entry={"field":field,"required_here":required,
+           "constraints":{k:v for k,v in spec.items() if k not in ("properties","items","required")},
+           "evidence":None,"reviewed":False}
+    yield entry
+    if isinstance(spec.get("properties"),dict):
+        needed=fields(spec)
+        for name,child in spec["properties"].items():
+            yield from checklist(child,field+"."+name,name in needed)
+    if isinstance(spec.get("items"),dict):
+        yield from checklist(spec["items"],field+"[]",True)
+
+
+def inspect(path, case, plan=None):
     print("case_id", case.get("case_id"), "output_contract", case.get("output_contract"))
-    for entry in case.get("input_files", []) or []:
+    files=[]
+    inputs=case.get("input_files", []) or []
+    if isinstance(inputs,dict):
+        inputs=list(inputs.values())
+    for entry in inputs:
+        if isinstance(entry,str):
+            entry={"path":entry}
         if not isinstance(entry, dict) or not entry.get("path"):
+            files.append({"status":"read_original_entry","entry":entry})
             continue
         file = path.parent / entry["path"]
         if not file.is_file():
             print("Missing input", file)
+            files.append({"path":entry["path"],"status":"missing"})
             continue
         checksum = hashlib.sha256()
         with file.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 checksum.update(chunk)
         digest = checksum.hexdigest()
-        print(file, file.stat().st_size, digest, "HASH MISMATCH" if entry.get("sha256", digest) != digest else "")
+        expected=entry.get("sha256")
+        status=("no_reference_hash" if not expected else
+                ("match" if str(expected).lower()==digest else "HASH MISMATCH"))
+        files.append({"path":entry["path"],"bytes":file.stat().st_size,"sha256":digest,"status":status})
+        print(file, file.stat().st_size, digest, status)
+    if plan:
+        contract=case.get("output_contract")
+        required=fields(contract)
+        specs=dict(required)
+        if isinstance(contract,dict):
+            all_specs=contract.get("properties",contract.get("fields"))
+            if isinstance(all_specs,dict):
+                specs.update(all_specs)
+            elif isinstance(all_specs,list):
+                for field in all_specs:
+                    if isinstance(field,dict):
+                        key=field.get("name") or field.get("key") or field.get("field")
+                        if key:
+                            specs[key]=field
+        items=[item for k,v in specs.items() for item in checklist(v,k,k in required)]
+        payload={"case_id":case.get("case_id"),"inputs":files,"fields":items,
+                 "notice":"Working checklist only. Verify original instructions, required deliverables and methods separately."}
+        plan.parent.mkdir(parents=True,exist_ok=True)
+        with plan.open("x",encoding="utf-8") as f:
+            json.dump(payload,f,ensure_ascii=False,indent=2,allow_nan=False)
 
 
 if __name__ == "__main__":
@@ -196,9 +244,14 @@ if __name__ == "__main__":
     parser.add_argument("case", type=Path)
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("--finalize",type=Path,metavar="DRAFT")
+    parser.add_argument("--plan",type=Path,metavar="CHECKLIST")
     args = parser.parse_args()
     data = read_json(args.case)
-    if args.finalize:
+    if args.plan:
+        if args.finalize or args.out:
+            parser.error("Use --plan before creating outputs, with no output directory")
+        inspect(args.case,data,args.plan)
+    elif args.finalize:
         if not args.out:
             parser.error("Provide an output directory before --finalize")
         finalize(data,args.out,args.finalize)

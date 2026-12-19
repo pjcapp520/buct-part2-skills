@@ -10,7 +10,7 @@ import pandas as pd
 import scipy
 from scipy import stats
 from scipy.special import gammaln
-from source import read_table, write_json
+from source import read_table, write_json, pairing
 
 
 def describe(x):
@@ -159,13 +159,10 @@ def analyze(df, spec):
         raise ValueError("Check design and number of groups")
     if design == "paired":
         key = spec["pair_id"]
-        if obs.duplicated([key,group]).any():
-            raise ValueError("Multiple records per pair and condition; check repeated measurements")
-        if obs[key].isna().any() or obs[key].astype(str).str.strip().eq("").any():
-            raise ValueError("Missing pair identifier")
-        wide = obs.pivot(index=key, columns=group, values=value)
-        report["pairing"] = {"observed_ids":len(wide), "complete_all_groups":len(wide.dropna()),
-                             "missing_all_endpoints":int(df[key].dropna().nunique() - len(wide))}
+        full,indices=pairing(df,spec)
+        wide=full[levels].dropna(how="all")
+        report["pairing"] = {"observed_ids":len(wide),"complete_all_groups":len(wide.dropna()),
+                             "missing_all_endpoints":len(full)-len(wide)}
     elif min(map(len, groups.values())) >= 2:
         test = stats.levene(*groups.values(), center="median")
         report["brown_forsythe_p"] = float(test.pvalue) if np.isfinite(test.pvalue) else None
@@ -205,8 +202,34 @@ def analyze(df, spec):
         if design == "paired":
             item["incomplete_observed_pairs"] = len(wide) - len(a)
             item["paired_means"] = [float(a.mean()),float(b.mean())] if len(a) else None
+            item["complete_row_indices"]=[[indices[k,left],indices[k,right]] for k in pairs_df.index]
+            item["difference_sum"] = float(math.fsum(a-b))
+            if len(a) and method=="mean" and "mean_difference" in item:
+                if not math.isclose(item["difference_sum"]/len(a),item["mean_difference"],abs_tol=1e-12,rel_tol=1e-10):
+                    raise ValueError("Recheck paired differences and numeric precision")
         comparisons.append({"first_minus_second": [left, right], **item})
     holm(comparisons)
+    if "practical_margin" in spec:
+        margin=spec["practical_margin"]
+        if (method!="mean" or not spec.get("unit") or type(margin) not in (float,int)
+                or not math.isfinite(margin) or margin<=0 or not isinstance(spec.get("margin_source"),str)
+                or not spec["margin_source"].strip()):
+            raise ValueError("A positive prespecified margin needs mean differences, units and a margin_source")
+        report["practical_margin"]={"magnitude":margin,"unit":spec["unit"],"source":spec["margin_source"],
+            "scope":"Compare pointwise confidence bounds with a prespecified threshold. No equivalence test."}
+        for row in comparisons:
+            label="unavailable"
+            if row.get("pointwise_ci"):
+                lo,hi=row["pointwise_ci"]
+                if lo>margin:
+                    label="entirely_above_positive_margin"
+                elif hi< -margin:
+                    label="entirely_below_negative_margin"
+                elif lo> -margin and hi<margin:
+                    label="entirely_between_margins"
+                else:
+                    label="touches_or_crosses_margin"
+            row["pointwise_vs_margin"]=label
     report["comparisons"] = comparisons
     return report
 
@@ -214,7 +237,8 @@ def analyze(df, spec):
 def export_contrasts(report,path):
     import csv
     names=["first","second","method","n1","n2","effect","estimate","unit","ci_level",
-           "lo","hi","statistic","df","p","p_holm","direction","pointwise_interval","reason"]
+           "lo","hi","statistic","df","p","p_holm","direction","pointwise_interval","reason",
+           "margin","pointwise_vs_margin","standardized_effect","standardized_estimate"]
     with path.open("w",encoding="utf-8",newline="") as stream:
         writer=csv.DictWriter(stream,fieldnames=names)
         writer.writeheader()
@@ -227,7 +251,10 @@ def export_contrasts(report,path):
             writer.writerow(dict(first=first,second=second,method=row["method"],n1=row["n"][0],n2=row["n"][1],
                 effect=row.get("effect","mean difference"),estimate=est,unit="1" if "effect" in row else report["unit"],
                 ci_level=report["confidence"],lo=lo,hi=hi,statistic=row.get("statistic",row.get("t")),df=row.get("df"),
-                p=row.get("p"),p_holm=row.get("p_holm"),direction=direction,pointwise_interval=meaning,reason=row.get("reason")))
+                p=row.get("p"),p_holm=row.get("p_holm"),direction=direction,pointwise_interval=meaning,reason=row.get("reason"),
+                margin=report.get("practical_margin",{}).get("magnitude"),pointwise_vs_margin=row.get("pointwise_vs_margin"),
+                standardized_effect=next((k for k in ("cohen_dz","hedges_g_pooled") if k in row),None),
+                standardized_estimate=row.get("cohen_dz",row.get("hedges_g_pooled"))))
 
 
 if __name__ == "__main__":

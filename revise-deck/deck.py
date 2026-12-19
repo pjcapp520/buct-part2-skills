@@ -14,6 +14,7 @@ from pptx.util import Pt
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from PIL import Image
 from paper import index_pdf, locate, crop_figure
+from evidence_table import read_sources,bind_cells,audit_saved,check_workbook
 
 
 def digest(blob):
@@ -26,6 +27,7 @@ def save_json(path, data):
 
 def describe(shape, deck):
     record = {"id": shape.shape_id, "name": shape.name, "kind": str(shape.shape_type)}
+    record["object_xml_sha256"]=digest(shape._element.xml.encode("utf-8"))
     if shape.is_placeholder:
         ph = shape.placeholder_format
         record.update(idx=ph.idx, placeholder=str(ph.type))
@@ -283,6 +285,44 @@ def change_log(before, after, records):
     return changes
 
 
+def transfer_audit(source,output,links,plan):
+    """Map every original top-level drawing to destination objects or an explicit decision."""
+    inventory={(s["page"],o["id"]):o for s in source["slides"] for o in s["objects"]}
+    mapped={k:[] for k in inventory}
+    skipped={}
+    for page,shape_id,item in links:
+        target=next(o for o in output["slides"][page-1]["objects"] if o["id"]==shape_id)
+        refs=item.get("source_objects",[])
+        direct="from_page" in item and "from_id" in item
+        if direct:
+            refs=[(item["from_page"],item["from_id"]),*refs]
+        for j,pair in enumerate(refs):
+            key=tuple(pair)
+            if key not in inventory:
+                raise ValueError(f"Check source page/object {key}")
+            original=inventory[key]
+            fields=[]
+            if j==0 and direct and (item.get("kind")=="picture" or item.get("_imported")):
+                fields=[k for k in ("text","chart","categories","table","image_sha256") if k in original]
+                if not fields or any(original[k]!=target.get(k) for k in fields):
+                    raise ValueError(f"Native object {key} changed at page {page}, id {shape_id}")
+            mapped[key].append({"page":page,"id":shape_id,"exact_fields":fields,
+                                "review_wording":not fields,"box":target.get("box")})
+    for entry in plan.get("omissions",[]):
+        key=entry["page"],entry["id"]
+        if key not in inventory or mapped[key] or key in skipped or not entry.get("reason","").strip():
+            raise ValueError(f"Check conflicting or incomplete omission for {key}")
+        skipped[key]=entry["reason"]
+    unresolved=[list(k) for k,v in mapped.items() if not v and k not in skipped]
+    if unresolved and plan.get("require_coverage"):
+        raise ValueError(f"Unmapped source drawings (page, id): {unresolved[:12]}")
+    rows=[{"source_page":k[0],"source_id":k[1],"name":inventory[k]["name"],"targets":v,
+           "omission_reason":skipped.get(k)} for k,v in mapped.items()]
+    return {"source_sha256":source["sha256"],"output_sha256":output["sha256"],"original_count":len(rows),
+            "mapped_count":sum(bool(v) for v in mapped.values()),"omitted_count":len(skipped),
+            "unresolved":unresolved,"mappings":rows}
+
+
 def build(plan_path, out):
     root = plan_path.parent
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
@@ -299,9 +339,15 @@ def build(plan_path, out):
         raise ValueError("In-place editing requires a page-for-page source")
     deck = source if edit else Presentation(str(template))
     papers = {key:index_pdf(root/value) for key,value in plan.get("papers",{}).items()}
+    tables=read_sources(root,plan.get("tables",{}))
+    bound_cells=[]
+    charts=[]
+    links=[]
+    claimed=set()
     baseline = inventory(template)
     layout_parts = {(l["master"],l["layout"]):l["parts"] for l in baseline["layouts"]}
     expected = []
+    page_layouts=[]
     if not edit:
         # Retain the actual masters, themes and layouts; remove only sample slide relationships.
         ids = deck.slides._sldIdLst
@@ -333,18 +379,41 @@ def build(plan_path, out):
             expected.append(layout_parts[(page.get("master",0),page["layout"])])
             master = deck.slide_masters[page.get("master", 0)]
             slide = deck.slides.add_slide(master.slide_layouts[page["layout"]])
+        layout=slide.slide_layout
+        slots={s.placeholder_format.idx:describe(s,deck) for s in layout.placeholders}
+        page_layouts.append(slots)
+        used_slots=set()
         bindings = []
         for item in page["objects"]:
+            if "slot" in item:
+                if not edit and item["slot"] in used_slots:
+                    raise ValueError(f"Slide {i+1}: repeated assignment to slot {item['slot']}")
+                used_slots.add(item["slot"])
+            cell_ref=None
+            if "cells" in item:
+                item,cell_ref=bind_cells(item,tables)
             if item.get("kind")=="native":
                 if edit:
                     raise ValueError("Use native transfer in target-template mode")
                 item=import_object(item,source)
+                item["_imported"]=True
             if item.get("kind")=="paper_figure":
                 key=item["paper"]
                 clip={"paper":key,"page":item["page"],"crop_pt":item["crop_pt"],"dpi":item.get("dpi",240)}
                 blob=crop_figure(root/plan["papers"][key],papers[key],clip)
-                item={**item,"kind":"picture","_crop":blob,"evidence":[clip,*item.get("evidence",[])]}
+                extra=item.get("evidence",[])
+                item={**item,"kind":"picture","_crop":blob,"evidence":[clip,*(extra if isinstance(extra,list) else [extra])]}
             shape = add_object(slide, deck, item, source, root)
+            links.append((i+1,shape.shape_id,item))
+            if edit and item.get("kind")!="move":
+                field=(i+1,shape.shape_id,item.get("row"),item.get("col"))
+                if field in claimed:
+                    raise ValueError(f"Repeated content edit at {field}. Consolidate edits to the same target")
+                claimed.add(field)
+            if item.get("kind") in ("chart","chart_values"):
+                charts.append((i+1,shape.shape_id,item))
+            if cell_ref:
+                bound_cells.append((i+1,shape.shape_id,item,cell_ref))
             if item.get("name"):
                 shape.name = item["name"]
             bindings.append({"shape_id": shape.shape_id, "evidence": item.get("evidence", page["evidence"]),
@@ -379,7 +448,69 @@ def build(plan_path, out):
             raise ValueError(f"Check speaker notes on slide {slide['page']}")
     if edit:
         save_json(out/"changes.json",change_log(baseline,reopened,records))
+    elif source_path:
+        save_json(out/"source-coverage.json",transfer_audit(inventory(source_path),reopened,links,plan))
+    bindings_verified=audit_saved(reopened["slides"],bound_cells)
+    if charts:
+        stored=Presentation(str(deck_file))
+        workbook_checks=[]
+        for page,shape_id,item in charts:
+            target=next(s for s in stored.slides[page-1].shapes if s.shape_id==shape_id)
+            books=[r.target_part.blob for r in target.chart.part.rels.values() if not r.is_external and r.reltype==RT.PACKAGE]
+            if len(books)!=1:
+                raise ValueError(f"Review workbook relationship for slide {page} shape {shape_id}")
+            try:
+                data=check_workbook(books[0],item["categories"],item["series"])
+            except ValueError as e:
+                raise ValueError(f"Slide {page} shape {shape_id}. {e}") from e
+            workbook_checks.append({"page":page,"shape_id":shape_id,**data})
+        save_json(out/"workbook-checks.json",workbook_checks)
+    if bindings_verified:
+        save_json(out/"cell-sources.json",bindings_verified)
+        by_shape={(page,shape_id,id(ref)) for page,shape_id,item,ref in bound_cells}
+        for entry in evidence:
+            ref=entry["source"]
+            if isinstance(ref,dict) and "source_table" in ref and (
+                    entry["slide"],entry["shape_id"],id(ref)) in by_shape:
+                entry["status"]="saved_value_match"
     save_json(out/"evidence.json",evidence)
+    coverage={}
+    for kind,entries,tag in (("papers",papers,"paper"),("tables",tables,"source_table")):
+        for key,meta in entries.items():
+            hits=[e for e in evidence if isinstance(e["source"],dict) and e["source"].get(tag)==key
+                  and (tag=="paper" or e["status"]=="saved_value_match")]
+            coverage[kind+"/"+key]={"file":meta["file"],"sha256":meta["sha256"],
+                "slides":sorted({e["slide"] for e in hits}),
+                "references":[{"page":e["slide"],"id":e["shape_id"],"status":e["status"],
+                               "locator":e["source"]} for e in hits]}
+    required=plan.get("required_sources",[])
+    if not isinstance(required,list):
+        raise ValueError("List required_sources as papers/<id> or tables/<id>")
+    uncovered=[key for key in required if not coverage.get(key,{}).get("slides")]
+    save_json(out/"source-index.json",{"sources":coverage,"uncovered":uncovered,
+              "unreferenced":[k for k,v in coverage.items() if not v["slides"]]})
+    if uncovered:
+        raise ValueError(f"Unreferenced required material: {uncovered}")
+    geometry=[]
+    for record,slide,slots in zip(records,reopened["slides"],page_layouts):
+        objects={o["id"]:o for o in slide["objects"]}
+        alignments=[]
+        for item in record["objects"]:
+            shape=objects[item["shape_id"]]
+            slot=item.get("slot",shape.get("idx"))
+            target=slots.get(slot,{}).get("box")
+            box=shape.get("box")
+            delta=None
+            inside=None
+            if box and target:
+                delta=[round(a-b,5) for a,b in zip(box,target)]
+                x,y,w,h=box
+                l,t,u,v=target
+                inside=(x>=l-.001 and y>=t-.001 and x+w<=l+u+.001 and y+h<=t+v+.001)
+            alignments.append({"id":shape["id"],"slot":slot,"role":item["kind"],"box":box,
+                               "layout_box":target,"delta_xywh":delta,"within_slot":inside})
+        geometry.append({"page":slide["page"],"layout":slide["layout"],"objects":alignments})
+    save_json(out/"layout-audit.json",geometry)
     save_json(out/"template-checks.json",{"size_emu":reopened["size_emu"],"base":template.name,
               "pages":[{"page":i+1,"matches":expected[i]==s["parts"],**s["parts"]}
                        for i,s in enumerate(reopened["slides"])]})

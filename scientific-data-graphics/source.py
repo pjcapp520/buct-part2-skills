@@ -101,6 +101,29 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
 
+def pairing(frame, spec):
+    """One row per unit and condition. Maintain a row index even for missing endpoints."""
+    key,group,value=spec["pair_id"],spec["group"],spec["value"]
+    if len({key,group,value})!=3:
+        raise ValueError("Multiple records per pair cannot be checked. Use three distinct columns.")
+    active=frame.loc[frame[group].notna() & frame[group].astype("string").str.strip().ne(""),
+                     [key,group,value]].copy()
+    active[group]=active[group].astype(str)
+    units=active[key].astype("string")
+    if units.isna().any() or units.str.strip().eq("").any():
+        raise ValueError("Missing pair identifier")
+    if (units!=units.str.strip()).any():
+        raise ValueError("Resolve whitespace in pair IDs explicitly before matching")
+    active[key]=units
+    if active.duplicated([key,group]).any():
+        raise ValueError("Multiple records per pair and condition, including missing responses")
+    if not frame.index.is_unique:
+        raise ValueError("Need unique row indices for pairing")
+    wide=active.pivot(index=key,columns=group,values=value)
+    indices={(k,g):str(i) for i,k,g in active[[key,group]].itertuples(index=True,name=None)}
+    return wide,indices
+
+
 def reconcile(cfg,out):
     """Compare source multisets, preserving duplicate counts, nulls, literal IDs and source row numbers."""
     mapping=cfg["columns"]

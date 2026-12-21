@@ -11,13 +11,26 @@ from contrasts import analyze, export_contrasts
 from plot import render
 
 
-def verify(out):
+def plan_digest(cfg):
+    encoded=json.dumps(cfg,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def verify(out,cfg=None):
     with (out/"audit.json").open(encoding="utf-8") as stream:
         audit=json.load(stream)
     for name,digest in audit["sha256"].items():
         path=out/name
         if Path(name).name!=name or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
             raise ValueError(f"Missing or changed artifact {name}. Regenerate from the recorded input.")
+    if cfg is not None:
+        if plan_digest(cfg)!=audit["plan_sha256"]:
+            raise ValueError("Analysis plan changed. Review fields, filters and SQL before regenerating.")
+        original=json.loads((out/"import.json").read_text(encoding="utf-8"))
+        for key,src,info in [("file",cfg,original)]+(
+                [("lookup",cfg["lookup"],original["lookup"]["input"])] if "lookup" in cfg else []):
+            if hashlib.sha256(Path(src["file"]).read_bytes()).hexdigest()!=info["sha256"]:
+                raise ValueError(f"Source {key} changed since import")
     def read(name):
         with (out/name).open(encoding="utf-8",newline="") as stream:
             return list(csv.DictReader(stream))
@@ -44,7 +57,11 @@ def verify(out):
         for field in ("p","p_holm"):
             if row[field]!=(str(comp[field]) if comp.get(field) is not None else ""):
                 raise ValueError(f"Saved {field} differs from statistics")
-    return {"records":audit["raw"],"plotted":len(marks),"comparisons":len(comparisons),"verified_files":len(audit["sha256"])}
+    result={"records":audit["raw"],"plotted":len(marks),"comparisons":len(comparisons),
+            "verified_files":len(audit["sha256"])}
+    if cfg is not None:
+        result["checked_plan_and_inputs"]=True
+    return result
 
 
 def run(cfg, out):
@@ -125,7 +142,7 @@ def run(cfg, out):
     checks = {"input_sha256":audit["sha256"], "sha256":digests, "plotted_means":means,
               "raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
               "groups": n, "export": plot}
-    checks.update(group=cfg["group"],value=cfg["value"])
+    checks.update(group=cfg["group"],value=cfg["value"],plan_sha256=plan_digest(cfg))
     lines = [f"# {cfg['ylabel']} by {cfg['group']}", "",
              f"Source {audit['source']} ({len(data)} records). Complete on {fields}: {len(analysis)}.",
              "", "| Group | n | Mean | Sample SD | Median |", "|---|---:|---:|---:|---:|"]
@@ -164,6 +181,10 @@ def run(cfg, out):
             continue
         lines.append(f"{label} = {r['mean_difference']:.5g} {stats.get('unit') or ''}, "
                      f"CI [{lo:.5g}, {hi:.5g}], p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
+        if "leave_one_out" in r:
+            low,high=r["leave_one_out"]["range"]
+            lines.append(f"  Descriptive range after omitting one {r['leave_one_out']['unit']} at a time "
+                         f"[{low:.5g}, {high:.5g}]. All units remain in the estimate above.")
     if stats.get("practical_margin"):
         m=stats["practical_margin"]
         lines += ["",f"Prespecified margin ±{m['magnitude']} {m['unit']} ({m['source']}). {m['scope']}"]
@@ -183,13 +204,14 @@ def run(cfg, out):
     if plot.get("grayscale_preview"):
         digests["grayscale.png"]=hashlib.sha256((out/"grayscale.png").read_bytes()).hexdigest()
     write_json(out/"audit.json",checks)
-    write_json(out/"verification.json",verify(out))
+    write_json(out/"verification.json",verify(out,cfg))
     print(checks)
 
 
 if __name__ == "__main__":
-    if len(sys.argv)==3 and sys.argv[1]=="--verify":
-        print(verify(Path(sys.argv[2])))
+    if len(sys.argv) in (3,4) and sys.argv[1]=="--verify":
+        cfg=json.loads(Path(sys.argv[3]).read_text(encoding="utf-8-sig")) if len(sys.argv)==4 else None
+        print(verify(Path(sys.argv[2]),cfg))
         sys.exit(0)
     plan, dest = map(Path, sys.argv[1:])
     run(json.loads(plan.read_text(encoding="utf-8-sig")), dest)

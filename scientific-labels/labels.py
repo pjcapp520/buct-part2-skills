@@ -33,6 +33,28 @@ def delta(a,b):
     return ImageChops.lighter(ImageChops.lighter(r,g),ImageChops.lighter(bl,alpha))
 
 
+def support(mask):
+    return mask.point([0]+[255]*255)
+
+
+def touches(a,b):
+    return ImageChops.darker(a,b).getbbox() is not None
+
+
+def proof(original, final, region, dest):
+    """Write the original, saved output and nonzero difference at native resolution."""
+    x,y,r,b=region
+    bounds=max(0,x-10),max(0,y-10),min(original.width,r+10),min(original.height,b+10)
+    a=original.crop(bounds)
+    z=final.crop(bounds)
+    frame=Image.new("RGBA",(3*a.width+8,a.height),"#d2d9e4")
+    frame.alpha_composite(a,(0,0))
+    frame.alpha_composite(z,(a.width+4,0))
+    frame.paste(support(delta(a,z)).convert("RGBA"),(2*a.width+8,0))
+    frame.save(dest)
+    return {"file":dest.name,"crop":list(bounds),"order":["before","after","changed"]}
+
+
 def valid_box(box, size):
     a, b, c, d = box
     if not (0 <= a < c <= size[0] and 0 <= b < d <= size[1]):
@@ -60,20 +82,41 @@ def layout(item, size):
     if missing:
         raise ValueError(f"Missing glyphs for {item['id']}: {missing}")
     draw = ImageDraw.Draw(Image.new("L",(1,1)))
+    align=item.get("align","center")
+    if align not in ("left","center","right"):
+        raise ValueError("Use left, center or right alignment")
     for pixels in range(item["max_px"],item["min_px"]-1,-1):
         font = ImageFont.truetype(item["font"],pixels,index=item.get("index",0))
         if item.get("wrap") and "lines" not in item:
             display = wrap_lines(label,draw,font,right-x-2*pad)
         gap = max(1,round(pixels*.16))
-        a,b,c,d = draw.multiline_textbbox((0,0),display,font=font,spacing=gap,align="center")
+        a,b,c,d = draw.multiline_textbbox((0,0),display,font=font,spacing=gap,align=align)
         if c-a+2*pad <= right-x and d-b+2*pad <= bottom-y:
-            pos = ((x+right-c+a)//2-a,(y+bottom-d+b)//2-b)
-            return font,gap,pos,display
+            left={"left":x+pad-a,"center":(x+right-c+a)//2-a,"right":right-pad-c}[align]
+            pos = (left,(y+bottom-d+b)//2-b)
+            return font,gap,pos,display,align
     raise ValueError(f"Allow more space or confirm a new line break for {item['id']}")
 
 
 def compose(original, plan, out):
     spec = json.loads(plan.read_text(encoding="utf-8-sig"))
+    digest=hashlib.sha256(original.read_bytes()).hexdigest()
+    if spec.get("original_sha256",digest)!=digest:
+        raise ValueError("Original image differs from the approved revision")
+    wording_hash=None
+    if "wording_file" in spec:
+        blob=(plan.parent/spec["wording_file"]).read_bytes()
+        approved=json.loads(blob.decode("utf-8-sig"))
+        wording_hash=hashlib.sha256(blob).hexdigest()
+        if approved["language"]!=spec["language"]:
+            raise ValueError("Wording revision in a different language")
+        expected=approved["labels"]
+        if not isinstance(expected,dict) or set(expected)!={v["id"] for v in spec["labels"]}:
+            raise ValueError("Wording IDs differ from the correction list")
+        for item in spec["labels"]:
+            ref=expected[item["id"]]
+            if any(ref[k]!=item[k] for k in ("before","text")):
+                raise ValueError(f"Check approved wording, symbols and units for {item['id']}")
     with Image.open(original) as source:
         base = source.convert("RGBA")
         metadata = {k:source.info[k] for k in ("icc_profile","dpi") if source.info.get(k)}
@@ -97,7 +140,7 @@ def compose(original, plan, out):
             patch = ImageChops.multiply(patch,mask)
         if not patch.getbbox():
             raise ValueError("Missing erasure area")
-        if ImageChops.multiply(patch,ImageChops.lighter(allowed,overlap)).getbbox():
+        if touches(patch,ImageChops.lighter(allowed,overlap)):
             raise ValueError("Erasure overlaps a previous correction")
         previous = canvas.copy()
         new = layout(item, base.size)
@@ -110,9 +153,9 @@ def compose(original, plan, out):
         canvas.paste(fill,(0,0),patch)
         report = {"id":item["id"],"before":item["before"],"expected":item["text"],"erased":item["erase"]}
         if new:
-            font,gap,pos,display = new
+            font,gap,pos,display,align = new
             ink = Image.new("L", base.size)
-            ImageDraw.Draw(ink).multiline_text(pos,display,font=font,fill=255,spacing=gap,align="center")
+            ImageDraw.Draw(ink).multiline_text(pos,display,font=font,fill=255,spacing=gap,align=align)
             bbox = ink.getbbox()
             if not bbox:
                 raise ValueError("No visible glyphs")
@@ -129,7 +172,7 @@ def compose(original, plan, out):
             visible = sum(delta(before_ink,canvas).histogram()[1:])
             if not visible:
                 raise ValueError("Label invisible on restored background")
-            report.update(glyph_coverage=True, visible_ink_pixels=visible)
+            report.update(glyph_coverage=True, visible_ink_pixels=visible,align=align)
             allowed = ImageChops.lighter(allowed,ink)
             report.update(font=font.getname(),pixel_size=font.size,ink_bounds=bbox,lines=display)
             report["font_sha256"]=hashlib.sha256(Path(font.path).read_bytes()).hexdigest()
@@ -138,12 +181,14 @@ def compose(original, plan, out):
         allowed = ImageChops.lighter(allowed,patch)
         report["changed_pixels"] = sum(delta(previous,canvas).histogram()[1:])
         report["changed_bbox"]=delta(previous,canvas).getbbox()
+        if not report["changed_pixels"] and item.get("require_change"):
+            raise ValueError(f"No change to required correction {item['id']}")
         report["review"]=("no pixel change, check target" if report["changed_pixels"]==0
                           else "compare saved pixels with reference wording and protected objects")
         reports.append(report)
     if spec.get("protect"):
         keep = Image.open(plan.parent/spec["protect"]).convert("L")
-        if keep.size != base.size or ImageChops.multiply(keep,allowed).getbbox():
+        if keep.size != base.size or touches(keep,allowed):
             raise ValueError("Correction overlaps a protected region")
     out.mkdir(exist_ok=True,parents=True)
     dest = out / "figure.png"
@@ -152,10 +197,16 @@ def compose(original, plan, out):
     canvas.save(dest,**metadata)
     final = Image.open(dest).convert("RGBA")
     difference = delta(base,final)
-    outside = ImageChops.subtract(difference,allowed.point(lambda v:255 if v else 0))
+    outside = ImageChops.subtract(difference,support(allowed))
     if outside.getbbox():
         raise ValueError("Unexpected changes outside the approved area")
-    report = {"language":spec["language"],"original_sha256":hashlib.sha256(original.read_bytes()).hexdigest(),
+    if spec.get("proof"):
+        for n,entry in enumerate(reports,1):
+            boxes=entry["erased"]+([entry["ink_bounds"]] if "ink_bounds" in entry else [])
+            region=[fn(b[j] for b in boxes) for j,fn in enumerate([min,min,max,max])]
+            entry["proof"]=proof(base,final,region,out/f"label-{n:03d}.png")
+    report = {"language":spec["language"],"original_sha256":digest,"wording_sha256":wording_hash,
+              "output_sha256":hashlib.sha256(dest.read_bytes()).hexdigest(),
               "size":list(final.size),"outside_changed":sum(outside.histogram()[1:]),"labels":reports,
               "review":"Layout and pixel checks only. Confirm glyphs, scientific content and surrounding geometry visually."}
     (out/"labels_check.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")

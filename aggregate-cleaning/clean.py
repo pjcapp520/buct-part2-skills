@@ -108,8 +108,19 @@ def run(source, rules, out):
             raise ValueError("Check delimiter or repeated header")
         rows = list(reader)
     keys = cfg["keys"]
-    if not keys or not rows or not all(k in headers for k in keys):
+    if not isinstance(keys,list) or not keys or len(set(keys))!=len(keys) or not rows or not all(k in headers for k in keys):
         raise ValueError("Need an explicit business key and a nonempty table")
+    markers=cfg.get("missing_keys",{})
+    if not isinstance(markers,dict) or set(markers)-set(keys) or any(
+            not isinstance(v,list) or not all(isinstance(s,str) for s in v) for v in markers.values()):
+        raise ValueError("missing_keys maps business key fields to lists of literal missing codes")
+    def key_token(s):
+        # Compatibility folding would merge distinct identifiers such as H₂ and H2.
+        s=unicodedata.normalize("NFC",s.strip())
+        return s.casefold() if cfg.get("casefold_keys") else s
+    missing={k:{""}|{key_token(s) for s in markers.get(k,[])} for k in keys}
+    missing_fields={}
+    compatibility=defaultdict(lambda:defaultdict(list))
     groups = defaultdict(list)
     observed = []
     added = [f"{col}__{tag}" for col in cfg["fields"] for tag in ("value","unit","qc")]
@@ -120,11 +131,12 @@ def run(source, rules, out):
     for i, row in enumerate(rows, 1):
         if None in row or None in row.values():
             raise ValueError(f"Malformed record {i}")
-        key = [text(row[k]) for k in keys]
-        if cfg.get("casefold_keys"):
-            key = [k.casefold() for k in key]
+        key = [s if (s:=key_token(row[k])) not in missing[k] else "" for k in keys]
         if all(key):
             groups[tuple(key)].append(i)
+            compatibility[tuple(text(v) for v in key)][tuple(key)].append(i)
+        else:
+            missing_fields[i]=[k for k,s in zip(keys,key) if not s]
         retained = {**row, "_source_record":i, "_duplicate_group":""}
         for col, spec in cfg["fields"].items():
             metric = text(row[spec["metric_column"]]) if "metric_column" in spec else col
@@ -154,6 +166,9 @@ def run(source, rules, out):
                                  normalized_limit=limit,embedded_unit=embedded,iqr_review=False))
         cleaned.append(retained)
     duplicates = [v for v in groups.values() if len(v) > 1]
+    collisions=[{"review_only":[{"key":list(key),"records":ids} for key,ids in forms.items()]}
+                for forms in compatibility.values() if len(forms)>1]
+    flagged={n for g in collisions for form in g["review_only"] for n in form["records"]}
     conflict_log = []
     for group_id, ids in enumerate(duplicates, 1):
         variants = [rows[i-1] for i in ids]
@@ -200,6 +215,7 @@ def run(source, rules, out):
               "rules_sha256": hashlib.sha256(rules.read_bytes()).hexdigest(),
               "rows": len(rows), "headers": headers, "cells": len(observed),
               "incomplete_keys": sorted({x["record"] for x in observed if not x["key_complete"]}),
+              "missing_key_fields":missing_fields,"compatibility_collisions":collisions,
               "potential_duplicate_groups": duplicates,
               "duplicate_details":conflict_log,
               "counts": [{"metric": m, "status": s, "n": n} for (m, s), n in sorted(counts.items())]}
@@ -227,6 +243,7 @@ def run(source, rules, out):
             if item["normalized"]=="": reasons.append(item["status"])
             if item["iqr_review"]: reasons.append("iqr_review")
             if not item["key_complete"]: reasons.append("incomplete_key")
+            if item["record"] in flagged: reasons.append("key_compatibility_review")
             if dup: reasons.append("duplicate_key")
             if reasons:
                 writer.writerow({**item,"key":json.dumps(item["key"],ensure_ascii=False),

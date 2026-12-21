@@ -323,6 +323,42 @@ def transfer_audit(source,output,links,plan):
             "unresolved":unresolved,"mappings":rows}
 
 
+def check_page(page,slide,old,deck):
+    n=slide["page"]
+    def require_strings(name):
+        values=page.get(name,[])
+        if not isinstance(values,list) or not all(isinstance(s,str) and s.strip() for s in values):
+            raise ValueError(f"Page {n} needs nonempty strings for {name}")
+        return values
+    words=require_strings("notes_include")
+    for term in words:
+        if term not in slide["notes"]:
+            raise ValueError(f"Page {n} missing speaker note phrase {term}")
+    yes,no=require_strings("must_show"),require_strings("must_not_show")
+    objects={obj["id"]:obj for obj in slide["objects"]}
+    protected=page.get("protect_ids",[])
+    for key in protected:
+        before=next((o for o in old["objects"] if o["id"]==key),None) if old else None
+        if not before or before!=objects.get(key):
+            raise ValueError(f"Page {n} protected source object changed or missing: {key}")
+    checked=[]
+    for box in page.get("reserved_boxes",[]):
+        rectangle(box,deck)
+        a,b,u,v=box
+        for key,obj in objects.items():
+            if obj.get("placeholder") and not obj.get("text") and not any(
+                    k in obj for k in ("image_sha256","chart","table","children")):
+                continue
+            if not obj.get("box"):
+                raise ValueError(f"Page {n} needs manual box verification for {key}")
+            x,y,w,h=obj["box"]
+            if min(a+u,x+w)>max(a,x)+1e-5 and min(b+v,y+h)>max(b,y)+1e-5:
+                raise ValueError(f"Page {n} object {key} enters reserved area {box}")
+        checked.append(box)
+    return {"page":n,"notes_matched":words,"unchanged_ids":protected,"reserved_boxes":checked,
+            "check_in_pdf":{"required":yes,"forbidden":no}}
+
+
 def build(plan_path, out):
     root = plan_path.parent
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
@@ -441,11 +477,15 @@ def build(plan_path, out):
         raise ValueError("Reopen page count mismatch")
     if reopened["size_emu"] != baseline["size_emu"]:
         raise ValueError("Page size differs from target")
+    constraints=[]
     for slide, page, parts in zip(reopened["slides"], pages, expected):
         if slide["parts"] != parts:
             raise ValueError(f"Layout, master or theme changed on page {slide['page']}")
         if slide["notes"].strip() != page["notes"].strip():
             raise ValueError(f"Check speaker notes on slide {slide['page']}")
+        old=baseline["slides"][slide["page"]-1] if edit else None
+        constraints.append(check_page(page,slide,old,deck))
+    save_json(out/"page-checks.json",constraints)
     if edit:
         save_json(out/"changes.json",change_log(baseline,reopened,records))
     elif source_path:

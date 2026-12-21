@@ -15,6 +15,12 @@ description: 按数据字典和逐指标单位规则清洗科研汇总表，保�
 
 回读 qc.json 中的 reread，unchanged_records 应等于原数据记录数，fields_checked 应等于记录数乘本次指定字段数，quality_groups 应等于质量表分层数。程序对照落盘表中的每个原字段、规范值、单位、状态和分类计数。表结构变动后从只读来源重跑。
 
+## 先查缺失的键，再判断哪些行可能重复
+
+键字段按 NFC 和去首尾空白比较，默认保留大小写、前导零、全角形式与上下标。只有字典明确允许时才设 casefold_keys。若样本号中 NA 表示缺失，给规则加 "missing_keys":{"sample":["NA"]}。此设置仅影响该键，不会把其他列里的 NA 一并清空。空白键始终缺失。
+
+在 qc.json 内按 missing_key_fields 定位缺失分量。compatibility_collisions 记录经兼容规范化会混淆的不同键，exceptions.csv 中用 key_compatibility_review 标出。逐条回看原标识，确认 A²、A2 等是否代表同一试样。即使测量值相等也不自动合并。
+
 ## 开始工作
 
 以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。

@@ -34,7 +34,8 @@ def review(folder, external=None):
     deck = folder / "presentation.pptx"
     objects = inventory(deck)
     ledger = folder / "content-map.json"
-    if ledger.is_file() and json.loads(ledger.read_text(encoding="utf-8"))["deck_sha256"]!=objects["sha256"]:
+    mapping=json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else None
+    if mapping and mapping["deck_sha256"]!=objects["sha256"]:
         raise ValueError("Slide file changed after evidence binding. Rebuild the map before rendering.")
     target = folder / "presentation.pdf"
     if external:
@@ -57,6 +58,7 @@ def review(folder, external=None):
     report = {"engine": engine, "deck_sha256": objects["sha256"], "pdf_sha256": digest(target.read_bytes()),
               "pages": []}
     expected = objects["size_emu"]
+    failures=[]
     titles=[]
     for slide in objects["slides"]:
         titles.append(next((compact(s["text"]) for s in slide["objects"]
@@ -74,6 +76,14 @@ def review(folder, external=None):
             misplaced=[j+1 for j,h in enumerate(titles) if j!=i and h!=title and len(h)>=8 and h in normalized]
             if title and title not in normalized and misplaced:
                 raise ValueError(f"Check PDF page order at page {i+1}. Possible source slides {misplaced}")
+            # NFC preserves case, sub/superscripts and units. Ignore only layout whitespace.
+            literal=lambda s: "".join(unicodedata.normalize("NFC",s).split())
+            plan=mapping["pages"][i] if mapping else {}
+            printed=literal(body)
+            missing=[s for s in plan.get("must_show",[]) if literal(s) not in printed]
+            stale=[s for s in plan.get("must_not_show",[]) if literal(s) in printed]
+            if missing or stale:
+                failures.append({"page":i+1,"missing":missing,"stale":stale})
             spans = [s for block in page.get_text("dict",flags=0)["blocks"]
                      for line in block.get("lines",[]) for s in line["spans"] if s["text"].strip()]
             tiny = [list(s["bbox"]) for s in spans if s["size"]<12]
@@ -98,6 +108,7 @@ def review(folder, external=None):
                         if cell and compact(cell) not in compact(body):
                             missing_cells.append([shape["id"],r,c])
             report["pages"].append({"page": i+1, "preview": preview.name,
+                "missing_phrases":missing,"forbidden_phrases":stale,
                 "check_text_position_ids":position_checks,
                 "title_matches_pdf":title in normalized if title else None,
                 "preview_sha256":digest(preview.read_bytes()),"verify_table_cells":missing_cells,
@@ -109,6 +120,8 @@ def review(folder, external=None):
                 "replacement_character": "\ufffd" in body,
                 "size_ok": all(abs(a-b/12700) < 1 for a,b in zip((page.rect.width,page.rect.height),expected))})
     save_json(folder / "render-checks.json", report)
+    if failures:
+        raise ValueError(f"Review required or outdated PDF wording: {failures}")
     print("Actual PDF pages rendered:", len(report["pages"]))
 
 

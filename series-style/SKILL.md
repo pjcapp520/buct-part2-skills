@@ -18,6 +18,12 @@ description: 依据已有图稿、指定素材与样式参考，统一科研系�
 3. 生成首批后把 style.json 与 asset-map.json 里的 stages 一起复用到新增或替换图。绑定角色与素材的规则只维护一份，每张图独立确定框和个数。新素材摘要不符先查版本。检查上一批每个同名角色的线宽、字号、方向和图例。
 4. 渐变、滤镜及遮罩优先用 resvg-py 或实际支持该效果的编辑器。可在独立环境运行 `python -m pip install resvg-py Pillow`。已验证 resvg-py 0.5.0。没有相容渲染器时保留 SVG 并注明待导出，不能用错误预览充当成品。按实际参考稿在 panel 添加采样，如 `"samples":[{"point":[0.2,0.4],"color":"#387d83","tolerance":2}]`。坐标为画布宽高比例，选内部平坦区域，tolerance 为各通道最大差。核对 color_samples 后仍需目视确认渐变、文字、连接和构图。
 
+## 将样式和源图标一起迁移
+
+若工单允许再分发所给素材，可设 "pack_assets":true。程序把角色所用 SVG 按内容摘要复制到输出的 assets 目录，在 style.json 及 asset-map.json 里记录相对位置和摘要。同一图标只存一次。先核对登记的各阶段、图号和数量，再将 style.json 与 assets 一起放入新目录 library。
+
+在续图计划中设 "roles_file":"library/style.json","relative_to_style":true，沿用经确认的 stages，重新指定 panels 和每个绑定的局部坐标。未打开 relative_to_style 时素材相对计划查找。移动后重跑并比较图标摘要、方向、箭头端点及文字。若摘要不符，回到获准的原素材。输出清单若只准 SVG 和 PNG，则把复用包留在工作目录。
+
 ## 开始工作
 
 以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。

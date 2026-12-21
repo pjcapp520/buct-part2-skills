@@ -62,7 +62,15 @@ def render(frame, cfg, out, prior_missing=0):
         from scipy.stats import t
     out.mkdir(exist_ok=True, parents=True)
     font = cfg.get("font", "DejaVu Sans")
-    font_manager.findfont(font, fallback_to_default=False)
+    font_path=font_manager.findfont(font, fallback_to_default=False)
+    from matplotlib.ft2font import FT2Font
+    literals=[cfg["xlabel"],cfg["ylabel"],cfg.get("title") or ""]
+    if group or categorical:
+        literals.extend(levels)
+    glyphs=FT2Font(font_path).get_charmap()
+    missing=sorted({ch for label in literals for ch in str(label) if not ch.isspace() and ord(ch) not in glyphs})
+    if missing:
+        raise ValueError(f"Missing glyphs in {font}: {''.join(missing[:20])}. Specify a font covering all labels")
     plt.rcParams.update({"font.family": font, "font.size": 9, "pdf.fonttype": 42, "svg.fonttype": "none",
                          "axes.spines.top": False, "axes.spines.right": False})
     fig, ax = plt.subplots(figsize=(cfg.get("width_mm", 140)/25.4, cfg.get("height_mm", 95)/25.4),
@@ -131,6 +139,22 @@ def render(frame, cfg, out, prior_missing=0):
     ax.set_ylabel(cfg["ylabel"])
     if cfg.get("title"):
         ax.set_title(cfg["title"], loc="left", pad=10, fontsize=11)
+    # dataLim includes the ends of error bars, unlike a min/max check of raw points.
+    limits={}
+    for axis,interval,setter,getter in (("x",ax.dataLim.intervalx,ax.set_xlim,ax.get_xlim),
+                                       ("y",ax.dataLim.intervaly,ax.set_ylim,ax.get_ylim)):
+        key=axis+"lim"
+        if key in cfg:
+            if axis=="x" and (categorical or pd.api.types.is_datetime64_any_dtype(frame[x])):
+                plt.close(fig)
+                raise ValueError("Specify xlim only for numeric x. Keep all categories and dates.")
+            lo,hi=map(float,cfg[key])
+            if (not np.isfinite([lo,hi]).all() or lo>=hi or lo>interval[0] or hi<interval[1]
+                    or (axis=="y" and log and lo<=0)):
+                plt.close(fig)
+                raise ValueError(f"{key} invalid or clips data or uncertainty {list(interval)}")
+            setter(lo,hi)
+        limits[axis]={"data_and_intervals":list(map(float,interval)),"displayed":list(map(float,getter()))}
     fig.canvas.draw()
     renderer=fig.canvas.get_renderer()
     collisions=[]
@@ -183,6 +207,7 @@ def render(frame, cfg, out, prior_missing=0):
         caption+=f" {repeats} observations share coordinates with another point."
     (out / "caption.txt").write_text(caption, encoding="utf-8")
     return {"n": counts, "omitted": omitted,"connected_indices":connections,"possible_clipping": bool(clipped),
+            "axis_limits":limits,"glyphs_checked":True,
             "overlapping_ticks":collisions,"observations_at_shared_coordinates":repeats,
             "missing_y_at_x": gaps, "font": font, "matplotlib": matplotlib.__version__, **verified}
 

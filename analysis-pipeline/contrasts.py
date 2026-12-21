@@ -126,6 +126,24 @@ def rank_comparison(a,b,paired,level,seed,reps):
             "ci_method":"percentile bootstrap","seed":seed,"reps":reps}
 
 
+def influence(a,b,paired,rows):
+    """Descriptive leave-one-unit-out range for the original signed mean contrast."""
+    if paired:
+        d=a-b
+        shifts=(d.mean()-d)/(len(d)-1)
+        base=d.mean()
+    else:
+        shifts=np.r_[(a.mean()-a)/(len(a)-1),(b-b.mean())/(len(b)-1)]
+        base=a.mean()-b.mean()
+    estimates=base+shifts
+    i=int(np.argmax(np.abs(shifts)))
+    return {"units":len(rows),"unit":"pair" if paired else "row",
+            "range":[float(estimates.min()),float(estimates.max())],
+            "largest_abs_shift":float(abs(shifts[i])),"omitted_indices":rows[i],
+            "estimate_without_unit":float(estimates[i]),
+            "both_signs":bool(estimates.min()<0<estimates.max())}
+
+
 def analyze(df, spec):
     group, value = spec["group"], spec["value"]
     complete = df[group].notna() & df[group].astype(str).str.strip().ne("") & df[value].notna()
@@ -207,6 +225,10 @@ def analyze(df, spec):
             if len(a) and method=="mean" and "mean_difference" in item:
                 if not math.isclose(item["difference_sum"]/len(a),item["mean_difference"],abs_tol=1e-12,rel_tol=1e-10):
                     raise ValueError("Recheck paired differences and numeric precision")
+        if method=="mean" and min(len(a),len(b))>=2:
+            rows=(item["complete_row_indices"] if design=="paired" else
+                  [[str(i)] for k in (left,right) for i in obs.index[obs[group]==k]])
+            item["leave_one_out"]=influence(a,b,design=="paired",rows)
         comparisons.append({"first_minus_second": [left, right], **item})
     holm(comparisons)
     if "practical_margin" in spec:

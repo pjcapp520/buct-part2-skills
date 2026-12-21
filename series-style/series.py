@@ -247,10 +247,32 @@ def build(plan, out):
                 if key in terms or not row["original"] or not row["replacement"]:
                     raise ValueError("Ambiguous term replacement. Check file, id and literal text")
                 terms[key]={k:row[k] for k in ("original","replacement")}
+    asset_base=base
     if spec.get("roles_file"):
         if "roles" in spec:
             raise ValueError("Choose a single source of role definitions")
         spec["roles"]=json.loads((base/spec["roles_file"]).read_text(encoding="utf-8-sig"))
+        if spec.get("relative_to_style"):
+            asset_base=(base/spec["roles_file"]).parent
+    if spec.get("pack_assets"):
+        for role in spec["roles"].values():
+            if "asset" not in role:
+                continue
+            src=asset_base/role["asset"]
+            read_svg(src)
+            blob=src.read_bytes()
+            sha=hashlib.sha256(blob).hexdigest()
+            if role.get("asset_sha256",sha)!=sha:
+                raise ValueError("Source asset changed before packing")
+            rel="assets/"+sha+".svg"
+            target=out/rel
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if target.exists() and target.read_bytes()!=blob:
+                raise ValueError("Pack destination contains a conflicting icon")
+            if not target.exists():
+                target.write_bytes(blob)
+            role.update(asset=rel,asset_sha256=sha)
+        asset_base=out
     used_terms=set()
     plans = {str((base/p["file"]).resolve()) for p in spec["panels"]}
     stages=spec.get("stages",{})
@@ -312,7 +334,7 @@ def build(plan, out):
                        or any(k.startswith("marker-") for k in c.attrib)
                        or (c is not node and c.get("id") in keys) for c in node.iter()):
                     raise ValueError("Only replace an isolated, unlabeled icon group")
-                path = base/role["asset"]
+                path = asset_base/role["asset"]
                 digest=hashlib.sha256(path.read_bytes()).hexdigest()
                 if role.get("asset_sha256",digest)!=digest:
                     raise ValueError(f"Source asset changed for role {item['role']}")

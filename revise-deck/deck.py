@@ -551,6 +551,34 @@ def build(plan_path, out):
                                "layout_box":target,"delta_xywh":delta,"within_slot":inside})
         geometry.append({"page":slide["page"],"layout":slide["layout"],"objects":alignments})
     save_json(out/"layout-audit.json",geometry)
+    # Compare homologous content boxes after reopening, in fractions of the target page.
+    consistent=[]
+    for rule in plan.get("consistent_slots",[]):
+        ids=rule["pages"]
+        tolerance=rule.get("tolerance",.003)
+        slot=rule["slot"]
+        if (not isinstance(ids,list) or len(set(ids))<2 or len(ids)!=len(set(ids))
+                or any(type(j)!=int or not 1<=j<=len(pages) for j in ids)
+                or type(slot)!=int or not 0<=tolerance<1):
+            raise ValueError("Specify a slot, two or more distinct page numbers and a fractional tolerance")
+        boxes=[]
+        for number in ids:
+            matches=[o for o in reopened["slides"][number-1]["objects"] if o.get("idx")==slot]
+            if len(matches)!=1 or not matches[0].get("box"):
+                raise ValueError(f"Check placeholder {slot} on page {number}")
+            boxes.append(matches[0]["box"])
+        deviations=[round(max(axis)-min(axis),6) for axis in zip(*boxes)]
+        if max(deviations)>tolerance:
+            raise ValueError(f"Placeholder {slot} drift on pages {ids}, x/y/width/height spans {deviations}")
+        consistent.append({"pages":ids,"slot":slot,"boxes":boxes,"spans":deviations,"tolerance":tolerance})
+    if consistent:
+        save_json(out/"slot-consistency.json",consistent)
+    for record in records:
+        for ref in record.get("require_quotes",[]):
+            hits=[ev for ev in evidence if ev["slide"]==record["page"] and ev["status"]=="literal_match"
+                  and all(ev["source"].get(k)==ref[k] for k in ("paper","page","quote"))]
+            if not hits:
+                raise ValueError(f"Missing matched quote on slide {record['page']} for paper page {ref['page']}")
     save_json(out/"template-checks.json",{"size_emu":reopened["size_emu"],"base":template.name,
               "pages":[{"page":i+1,"matches":expected[i]==s["parts"],**s["parts"]}
                        for i,s in enumerate(reopened["slides"])]})

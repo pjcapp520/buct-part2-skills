@@ -5,65 +5,35 @@ description: 按给定正确文本、双语词表和目标语言精确修正科�
 
 # 定点修正与双语图稿排版
 
-用工单词表确定每个输出版本的逐字目标，记录原字、大小写、上下标、上下文和引线终点。先排最长标签，再排相邻短标签。把校样与正式文件分开，交付要求的语言版本。
+## 先读工单
 
-每个标签可设 align 为 left、center 或 right，同时控制行间对齐和在目标框的位置。删除操作需明确 delete，必须产生变化的修订加 "require_change":true。保护区的非零蒙版像素均算受保护。计划根层加 "proof":true 会为每处生成 label-001.png 等局部校样，依次展示原稿、回读结果和差异。先看校样再看整图。确认每个修订位置、字符、单位和箭头指向，在核对表中分开记录机器检查与人工核读。
+读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
 
-## 将核准词表与排版计划分开
+    S=/skills/weekly-skill
+    mkdir -p /app/work /app/output
+    cd /app/work
+    python "$S/check_case.py" /input/case.json --plan worklist.json
 
-拿到确定的词表时，把每个语言版本的校对依据单独存为 UTF-8 JSON，例如 {"language":"zh-en","labels":{"a":{"before":"Old","text":"温度 Temperature (°C)"}}}。在计划顶层填 "wording_file":"terms.json"，相对计划路径读取。可同时填 original_sha256 绑定获准的原图版本。先核实词条来源，避免从待核对的排版稿反向制作词表。
+逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
 
-脚本在擦除前核对图像摘要、语言、完整标签 ID 及每条原文和目标文，保留大小写、空格、上下标和单位。换行用 lines 单独指定。删除须有明确授权且词表目标为空。检查 labels_check.json 中的 wording_sha256，再看逐处校样，确认文字确实指向正确对象。
+## 按核准文字修改原图
 
-## 开始工作
+1. 读取原图、task.md、能力范围、字体规则及给定词表。按照明确要求选择中文、英文或双语。逐条建立目标 ID、原文、确认文字、邻接对象、允许擦除区和禁改区。相同词在多个位置出现时逐个消歧。不得自行翻译、改单位或删除限定词。
+2. 按工单调用指定的图像编辑模型。输入原图和局部蒙版，要求只复原旧字下的背景，保留图形、箭头和原尺寸。仅取对齐后蒙版内的像素。复杂底纹用 background_image，保护线条和科学符号。若指定工具不可用，记录限制，只使用获准的替代方式。
+3. 用 Python 3.10+、Pillow 10+、fontTools 和实际字体文件。plan.json 的 size 是源图宽高，坐标为原图左、上、右开、下开。每项提供 before、text、erase、box、字体及字号范围。删除必须有授权、空文字和 delete=true。确认词表可用 wording_file 独立校对。
 
-以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+    python "$S/labels.py" original.png plan.json revised
 
-```sh
-S=/skills/weekly-skill
-mkdir -p /app/work /app/output
-cd /app/work
-python "$S/check_case.py" /input/case.json --plan worklist.json
-```
+4. 需要自动换行时给标签设 "wrap":true 和 "keep_together":["25 °C"]，列表仅放目标文字中的真实片段。程序优先减少行数、平衡行宽，拒绝拆开锁定表达式。双语有固定行序时用 lines，除换行外保留全部字符。若空间不足，先扩展到获准空白处，再按字体规则调整。
+5. 设 proof=true 查看逐处原图、改后图和像素差。labels_check.json 中 contrast_on_white 是白底下实心笔画相对原背景的对比度第十百分位。可按工单给 min_contrast，低于要求或采样不足时复查。逐字查看最终 figure.png，记录实际看到的字形和语言、缺字与残留。目标字符串只代表排版输入。确认 outside_changed 为零，手工复查蒙版内的箭头、线条和邻近标签。
 
-在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
+打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
 
-## 文字真值与定位
+## 交付前复核
 
-逐项读取 task.md、原图、terms、font_rules、capability_scope。只交要求的语言版本。以已确认文本为准，记录目标 ID、原词、目标词、关联对象、保留区和删除授权。用 OCR 及局部放大图定位候选，重复短词要按邻接关系、箭头和对象语义消歧。核对希腊字母、上下标、连字符与负号、角标、全半角、括号、空格、限定词、单位大小写和阈值，禁止自行翻译或补词。若只给删除指令，限定到指定区域并核对相邻公式。
+逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
 
-## 局部编辑
+    python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
+    python "$S/check_case.py" /input/case.json /app/output
 
-1. 用实际像素建立原图坐标。预览缩放或裁切过时还原起点、比例和偏移。文字紧框向外扩到抗锯齿边界，另画线条、箭头、公式、坐标轴等保护掩膜。将擦除范围与新文字容器分开。矢量源优先定点编辑 text/tspan，保留字形层级和变换。
-2. 遵照资源清单与能力范围调用指定图像编辑模型，给原图、局部掩膜和明确保留区。指令示例“仅修补遮罩内旧字背景，延续底色与线条，保留画布和周边像素，不绘制新文字”。返回结果与原图对齐，仅取允许区域，核对线段连续性。原图为纯色底时可直接采样背景。工具不可用时如实记录，在允许范围内局部重建。复杂渐变或交叉线不宜用白块覆盖。
-3. 核查字体文件覆盖所需字形（fc-match 加 fontTools cmap）。按分组固定字号阶梯，用真实字体度量。优先按语义换行，双语按工单给定顺序。数字和单位、分子式、运算符及上下标绑定。长词换行后仍拥挤时沿空白区域拓宽框，保持与锚点联系，最后才在许可范围调字号。上标/下标用确认的 Unicode 或单独基线与字号，复杂公式用真实公式排版后局部合成，核对表达式。
-4. Python 3.10+，可用 `python -m pip install "Pillow>=10" "fonttools>=4"`。运行 `python "$S/labels.py" original.png plan.json /app/output`。size 为原宽高。每项给原文、确认的 text、erase 矩形数组、box 排版矩形 [左,上,右开,下开]、背景色或同尺寸 background_image、字体路径、字号上下界和字色。可选 lines 仅插入换行，index 选 TTC 字体；可选 mask 为灰度精细擦除掩膜，protect 为全局白色保护区。指定删除用 text 为空且 delete 为 true。多语言分文件时每次从原图重新执行，分别存放再按合同命名。
-5. 默认生成 figure.png 和 labels_check.json。重新打开，对每处逐字核对原词残留、目标语言、断行、边界和字体覆盖，在核对表加 observed、判定来源与仍需复查的项目。渲染意图不等于实际识别结果。比对前后整图尺寸和允许掩膜之外的像素差，检查掩膜之内的边框、箭头及背景，确认没有盖掉非目标字。脚本检测重叠或过小容器会停止，修订坐标、掩膜、字体或断行再运行；无法定位的标签保留并说明。
-
-## 按工单执行与回查
-
-按原图坐标逐个核对目标区域。标签报告记录实际字形边界、字体文件摘要、TTC 索引、换行前后字符一致性与 changed_bbox。wording_preserved 核的是送去排版的字符串，最终仍需查看导出图上的字形与语言。原图含 DPI 或 ICC 信息时随 PNG 保存。删除操作若改动像素为零，回到原图核实选区。文字与保护区相交时收紧掩膜或重排，禁止取消对邻近科学对象的保护来绕过检查。
-
-## 操作细节与复核
-
-需要 fontTools 检查选定字体和 TTC 索引是否覆盖文字。缺字时按报告的 Unicode 码位更换有授权且覆盖完整的字体。显式 lines 优先。设 "wrap":true 时按汉字、空白和连续词试排，不拆连续英文词。逐字符核对换行前后内容，公式、负号和单位优先手动指定断行。
-
-逐项核对 changed_pixels、visible_ink_pixels 和 ink_bounds。脚本会阻止重复 ID、擦除区与先前修正重叠、文字不可见等情况。一个对象的多个修改区可放在同一 erase 中。字体字符表只能证明存在字形映射，还要按原尺寸查看渲染、基线、上下标与对比度。
-
-## 最小示例（合成）
-
-450×155 白底图在 (80,55) 附近有 Old，指定替换为 Temperature (°C)。将下列字体替换为实际已核对路径，运行第 4 步。示例输出含 figure.png 和记录 a 的实际字号、墨迹外框及区域外差异的 labels_check.json。
-```json
-{"size":[450,155],"language":"en","labels":[{"id":"a","before":"Old","text":"Temperature (°C)","erase":[[60,40,250,90]],"box":[30,20,420,130],"min_px":16,"max_px":30,"font":"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","background":"white","color":"#193249"}]}
-```
-
-## 回读与交付
-
-把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
-
-```sh
-python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
-python "$S/check_case.py" /input/case.json /app/output
-```
-
-第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。
+第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。

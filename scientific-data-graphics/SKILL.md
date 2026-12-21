@@ -5,88 +5,34 @@ description: 将科研表格或 SQLite 查询变为可复算的分布图、散�
 
 # 从观测记录到可复核科研图
 
-先确定读者要比较的量、单位和独立观察单位。画图后反查至少一个极值和一处缺测，按输出物理尺寸检查标注和色盲可辨性。
+## 先读工单
 
-两个条件重复测量可用 "plot":"paired","design":"paired","pair_id":"subject","order":["Before","After"]。用实际列名和组序替换示意值。有效配对用线连接，空心点表示单侧观测。核对 marks.csv 的 _paired、source_index 和图中线段，避免将各组有效 n 当作配对数。需要黑白打印时设 "grayscale_preview":true，实际打开 grayscale.png，看标记、线条与文字是否仍可分辨。
+读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
 
-## 排查读者看不见的数据
+    S=/skills/weekly-skill
+    mkdir -p /app/work /app/output
+    cd /app/work
+    python "$S/check_case.py" /input/case.json --plan worklist.json
 
-查看 plot-audit.json 中的 checks。observations_at_shared_coordinates 统计占用相同坐标的观测条数。明确真实样本数，并根据任务选择透明标记、频数标注或分面。散点图不偏移数值坐标。分布图的横向抖动仅为展示，仍须保留原值。
+逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
 
-overlapping_ticks 列出相邻刻度字符串的碰撞。定稿可启用 strict_labels，重叠时增加画布宽度、分面或使用经过核准的简写，在图注注明全称。另看成图中轴标题、图例及注释的遮挡。
+## 按科研问题生成可复算图件
 
-## 确保坐标轴包含全部区间
+用 Python 3.10+、Matplotlib 3.7+、NumPy、pandas、Pillow 和覆盖全部标签的字体，均值区间另需 SciPy。先记录数据出处、组别、单位、删失与缺失规则。plan.json 中的 file、numeric、group、value、xlabel、ylabel 对应真实文件和列名，散点与趋势另填 x。脚本默认输出 PDF、SVG 和 PNG。
 
-若工单要求多图可比，在配置中显式给出数值轴范围，例如 "ylim":[0,50]。连续数值横轴可用 xlim，日期和类别轴保留自身顺序。脚本检查坐标上下界、对数定义域和图元范围，含误差线端点。发现截断时应调整范围或分面，保留全部观测。按 plot-audit.json 的 checks.axis_limits 对照数据与实际显示区间，边缘的点、端帽和图例须再看导出的 PNG。
+    python "$S/plot.py" plan.json plot-out
 
-先选本机已安装且覆盖轴名、分组、标题及单位的字体。若报 Missing glyphs，按列出的缺字换字体并重新生成。数学公式、刻度负号和跨平台替换字体需另看 PDF。
+- 两个连续量用 scatter。重叠多或需核查边缘分布时，加入 "marginal_bins":12。主图保留原始坐标。顶部与右侧用统一分箱、颜色和线型显示各组频数。marginals.csv 的末箱包含上端点，逐组按轴求和应等于图中 n。该选项只适用线性数值散点。
+- 组间分布用 distribution 展示原始点与中位数、四分位距。独立样本均值可选 summary=mean_ci。重复测量两条件用 paired 加 design=paired、pair_id。趋势用 trend，核对时间间隔和缺测断点。超出支持范围时按相同证据规则另写绘图步骤。
+- 以目标栏宽实际查看 figure.png 及矢量稿。检查图例、刻度、遮挡、单位、字号和灰度区分度。按 marks.csv 回查两端极值和重叠点，对照 series.csv 与 plot-audit.json 验证样本量和区间。把 caption.txt 改成适合读者的独立图注，注明来源、组序、误差含义和省略项。
 
-## 开始工作
+打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
 
-以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+## 交付前复核
 
-```sh
-S=/skills/weekly-skill
-mkdir -p /app/work /app/output
-cd /app/work
-python "$S/check_case.py" /input/case.json --plan worklist.json
-```
+逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
 
-在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
+    python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
+    python "$S/check_case.py" /input/case.json /app/output
 
-## 明确图要回答的问题
-
-先把问题改写成一个可被数据支持的比较，列出横纵轴量、单位、组别、独立观测单位、聚合统计和误差含义。核对任务有无指定图型、面板、输出格式和分辨率。
-
-## 从真实数据建表
-
-1. 先查数据字典、快照版本、许可来源、测量单位、实验单位、键、重复测量和字段缺失码。核对 CSV 分隔、编码和首行是否为表头。列名两侧空白、科学计数法、前导零、异名映射均须有记录。分别统计空串、未测、低于检出限和真正的 0。比较独立 ID 与行数，重复值可能是独立观察。认真保留明确指定的来源变体。
-2. SQLite 先查 sqlite_master 与 PRAGMA table_info，确认字段类型、单位和行粒度。显式 SELECT、表别名、连接键、ORDER BY，参数化过滤。连接前后对比行数、键基数、未匹配键和 NULL。独立 GROUP BY COUNT/AVG 与 Python 对账。快照和数据库若表示相同观测，按键定位差异，禁止拼接双计数。缺表、权限或查询错误要保留错误和受影响范围，仅经任务允许才切换来源。
-3. 每行保留源定位。核对缺失前后各组 n，按物理范围和 IQR 标注疑点。先查单位、转录或批次，再按明确规则决定保留或排除，比较包含/排除的敏感性。每个过滤步骤保留原因、前后行数及受影响 ID。ID 一般不作连续变量。清洗规则、运行脚本、输入哈希、版本和命令随结果交付，源快照按授权保存。
-4. `source.py` 读取 UTF-8 CSV/TSV、SQLite 只读 SELECT 或有指定 sheet 的 XLSX。配置 file 为实际路径，numeric 列出要转换的数值列，missing 为确证的数值缺失码数组，missing_by_column 提供逐列配置并优先采用，keys 为待核对键数组。SQLite 另给 sql 和可选 params。CSV 可给 encoding、delimiter。脚本遇非法数值或空表会停止。先按原始行号追溯，修复映射后重跑。其余任务特有字段、分组、查询和推断由你据实补写到工作脚本。运行前把下列示例配置改为本次真实合同；命令里的相对路径从当前工作目录解析。
-
-## 绘制及独立复核
-
-1. 比较连续分布用 distribution（原点、横向抖动、四分位距和中位数）；两连续变量用 scatter，以颜色和点形双重区分组别；有真实顺序的时间序列用 trend，先明确缺测段并断开连线。分类名次用点/条并给有意义顺序，长度编码从零起。组成比核对分母。高密度改六边形计数或透明小点，量纲不同分面，色标注明单位、上下限和截断值。禁止无序类别连线、暗示因果的标题或以面积夸大差异。
-2. Python 3.10+，安装 `python -m pip install "pandas>=2" "numpy>=1.24" "matplotlib>=3.7" "Pillow>=9"`，XLSX 另需 openpyxl。运行 `python "$S/plot.py" plan.json /app/work/plot`。指定横轴 x（分布图可略）、value、group、plot、xlabel、ylabel。数值列均列入 numeric。使用 order 固定图例次序，font 指定本机含所需字形的字体，dpi、width_mm、height_mm 控制输出规格。对数轴标明底数并检查非正值。单面板超过 6 系列先分面并固定颜色映射。日期先解析并补刻度格式。扩展模式请复制脚本到工作目录改造。
-3. 交付 figure.pdf、figure.svg、figure.png 中要求的格式、marks.csv、绘图脚本与配置、图注、审计记录。图例逐项对回数据。用原表按键重算极值、组样本数、一个点及一个区间，检查丢弃量。误差线若需另加，写明 SD、SE 或何种 CI，显著性注明检验、样本单位和校正，缺信息就省去。caption.txt 是初稿，补研究对象、单位、面板、条件、来源和局限。
-4. 按期刊最终尺寸实际渲染 PDF，核对最小字号、负号、上下标、颜色和灰度、图例遮挡、字体嵌入和边界。用 `pdffonts` 或 PyMuPDF 检查字体，用 Pillow 实测像素与 DPI。字体告警或轴项太长时换可用字体、分行或加宽，重导后再查。plot-audit.json 的边界检测无法发现所有重叠。
-
-## 按工单执行与回查
-
-先在计划中写清楚一个点、一条线、一根误差棒各代表什么。分组原始观察用 plot=distribution，x 轴显示组名。核对 xlabel 对应分组变量，ylabel 含测量单位。默认给中位数和四分位距。仅当独立设计、线性纵轴和均值区间符合问题时，可在计划里加入 "summary":"mean_ci","design":"independent","confidence":0.95。此项另需 scipy>=1.10。若有独立单位 ID，指定 unit_id 检查重复。配对或聚类样本改用相应的差值或模型区间。
-
-空心菱形表示均值，线段为各组均值的单项 Student t 区间。series.csv 里有 mean、ci_low、ci_high、ci_level。单记录组和零离散组保留原点及均值，ci_note 说明区间未绘制的原因。区间越过物理边界时先检查模型假设和样本量，禁止手动截断。组均值区间不能直接当作组间差异区间。导出后查看图例、单位、轴和图注，再逐组回算。
-
-## 同一份数据有两种载体时
-
-运行 python "$S/source.py" compare.json /app/work/compare。示例配置如下。
-```json
-{"left":{"file":"snapshot.csv"},"right":{"file":"copy.sqlite","sql":"SELECT code, amount FROM measurements ORDER BY code"},"columns":{"id":"code","mass":"amount"},"numeric":["mass"],"missing_by_column":{"mass":["ND"]}}
-```
-columns 从左列映射到右列，覆盖所有待比较字段。标识符保留前导零。numeric 和确证的缺失码用左列名写在根层。两个来源按映射后的行值与出现次数比对，行序不同可以相等。必须先确认版本、单位、粒度与空值口径，SQL 数值读取遵循驱动实际精度。检查 reconciliation.json 的两份哈希、查询、行数和匹配数。差异会写入 differences.csv 并以非零状态退出，按两侧记录号查证。禁止合并同一份观测的两种副本。若仅有一个来源，按实际工单分析并如实说明无法交叉核对。
-
-## 操作细节与复核
-
-missing_by_column 可逐列声明缺失码，示例为 {"y":["","ND"]}。趋势图保留横坐标已知但响应缺失的位置，在那里断线并写入 missing_y_at_x。完全未记录的时间点需先按真实采样日程建立缺测行，禁止根据视觉间距猜测。每组相同横坐标重复出现时先核实重复测量设计。横轴应为数值，日期可在工作脚本中显式转成日期类型再调用 render。
-
-marks.csv 的 source_index 从 0 起，对应已读入的记录序号。series.csv 给出每组 n、最小值、四分位及最大值。逐组回查图注与这两张表。对数纵轴若有零或负值，检查单位和变换依据，保留原始值，禁止平移数据来通过检查。
-
-## 最小调用示例（合成）
-
-points.csv 有 x,y 两列和两行 1,2 与 3,5。把下列内容写入 plan.json，执行绘图命令。示例输出是两个点、对应两条 marks 记录和三种格式的同一张图。
-
-```json
-{"file":"points.csv","numeric":["x","y"],"x":"x","value":"y","plot":"scatter","xlabel":"Time (s)","ylabel":"Signal (mV)"}
-```
-
-## 回读与交付
-
-把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
-
-```sh
-python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
-python "$S/check_case.py" /input/case.json /app/output
-```
-
-第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。
+第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。

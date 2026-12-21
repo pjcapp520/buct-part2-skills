@@ -84,7 +84,7 @@ def run(source, rules, out):
     if not cfg.get("fields"):
         raise ValueError("Select fields explicitly")
     if any((out/n).resolve() in (source.resolve(),rules.resolve())
-           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv"]):
+           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv","by_group.csv"]):
         raise ValueError("Use an output directory separate from the inputs")
     for spec in cfg["fields"].values():
         ruleset = spec["metrics"].values() if "metrics" in spec else [spec]
@@ -250,11 +250,51 @@ def run(source, rules, out):
                                  "duplicate_group":dup,"reasons":"|".join(reasons)})
                 exceptions+=1
     report["review_cells"]=exceptions
+    if "summarize_by" in cfg:
+        strata=cfg["summarize_by"]
+        if not isinstance(strata,list) or len(set(strata))!=len(strata) or any(k not in headers for k in strata):
+            raise ValueError("summarize_by must be a list of distinct original column names")
+        buckets=defaultdict(list)
+        for cell in observed:
+            row=rows[cell["record"]-1]
+            group=tuple(row[k] for k in strata)
+            buckets[group,cell["column"],cell["metric"],cell["target"]].append(cell)
+        grouped=[]
+        for (group,col,metric,unit),items in sorted(buckets.items()):
+            nums=[Decimal(t["normalized"]) for t in items if t["normalized"]!=""]
+            pending=[t["record"] for t in items if not t["key_complete"] or
+                     cleaned[t["record"]-1]["_duplicate_group"] or t["record"] in flagged]
+            with localcontext() as ctx:
+                ctx.prec=40
+                avg=str(sum(nums)/len(nums)) if nums else ""
+            grouped.append({"stratum":json.dumps(dict(zip(strata,group)),ensure_ascii=False),
+                "column":col,"metric":metric,"unit":unit,"rows":len(items),"usable":len(nums),
+                "censored":sum(t["status"]=="censored" for t in items),
+                "other_without_value":sum(t["normalized"]=="" and t["status"]!="censored" for t in items),
+                "min":min(nums,default=""),"max":max(nums,default=""),"mean_all_numeric_rows":avg,
+                "review_key_records":json.dumps(pending),"input_records":json.dumps([t["record"] for t in items])})
+        with (out/"by_group.csv").open("w",newline="",encoding="utf-8") as stream:
+            writer=csv.DictWriter(stream,fieldnames=grouped[0])
+            writer.writeheader()
+            writer.writerows(grouped)
+        report["strata"]={"columns":strata,"groups":len(grouped),
+            "basis":"All retained numeric rows per field, metric and unit. Resolve key flags before subject-level use."}
     def reread(name):
         with (out/name).open("r",newline="",encoding="utf-8") as f:
             return list(csv.DictReader(f,strict=True))
     saved=reread("cleaned.csv")
     ledger=reread("cells.csv")
+    if "summarize_by" in cfg:
+        recovered=[]
+        for g in reread("by_group.csv"):
+            ids=json.loads(g["input_records"])
+            if len(ids)!=int(g["rows"]) or len(ids)!=sum(int(g[k]) for k in ("usable","censored","other_without_value")):
+                raise ValueError("Reconcile stratum denominators")
+            if any({k:saved[i-1][k] for k in strata}!=json.loads(g["stratum"]) for i in ids):
+                raise ValueError("Recheck stratum membership")
+            recovered.extend((i,g["column"]) for i in ids)
+        if sorted(recovered)!=sorted((t["record"],t["column"]) for t in observed):
+            raise ValueError("Stratified output lost or duplicated cells")
     if len(saved)!=len(rows) or len(ledger)!=len(observed):
         raise ValueError("Saved table lost records")
     for number,(raw,after) in enumerate(zip(rows,saved),1):
@@ -278,6 +318,8 @@ def run(source, rules, out):
     report["reread"]={"unchanged_records":len(saved),"fields_checked":len(ledger),"quality_groups":len(summaries)}
     report["table_sha256"]={n:hashlib.sha256((out/n).read_bytes()).hexdigest()
                        for n in ("cells.csv","cleaned.csv","quality.csv","exceptions.csv")}
+    if "summarize_by" in cfg:
+        report["table_sha256"]["by_group.csv"]=hashlib.sha256((out/"by_group.csv").read_bytes()).hexdigest()
     (out / "qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("records", len(rows), "cells", len(observed), "duplicate groups", len(duplicates))
 

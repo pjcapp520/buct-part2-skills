@@ -15,17 +15,62 @@ def cmap(path, index):
         return set(tt.getBestCmap() or {})
 
 
-def wrap_lines(text, draw, font, width):
-    lines = []
-    for paragraph in text.split("\n"):
-        line = ""
-        for token in re.findall(r"[\u3400-\u9fff]|[^\s\u3400-\u9fff]+|\s+",paragraph):
-            if line and draw.textlength(line+token,font=font)>width:
-                lines.append(line)
-                line = ""
-            line += token
-        lines.append(line)
+def wrap_lines(text, draw, font, width, keep=()):
+    """Minimize raggedness without changing characters or splitting locked expressions."""
+    lines=[]
+    for part in text.split("\n"):
+        if not part:
+            lines.append("")
+            continue
+        cuts={len(part)}
+        for i in range(1,len(part)):
+            if part[i].isspace() or part[i] in "，。；、！？：）】％,.;:%)]" or part[i-1] in "（【([":
+                continue
+            if part[i-1].isspace() or re.search(r"[\u3400-\u9fff]",part[i-1:i+1]):
+                cuts.add(i)
+        for unit in keep:
+            for m in re.finditer(re.escape(unit),part):
+                cuts.difference_update(range(m.start()+1,m.end()))
+        options={0:(0,0.,[])}
+        for j in sorted(cuts):
+            candidates=[]
+            for i in sorted(options,reverse=True):
+                piece=part[i:j]
+                occupied=draw.textlength(piece,font=font)
+                if occupied>width:
+                    break
+                n,cost,prior=options[i]
+                candidates.append((n+1,cost+(width-occupied)**2,prior+[piece]))
+            if candidates:
+                options[j]=min(candidates)
+        if len(part) not in options:
+            return None
+        lines.extend(options[len(part)][2])
     return "\n".join(lines)
+
+
+def contrast_measure(before,after,ink,bbox):
+    def luminance(rgb):
+        channels=[v/255 for v in rgb]
+        linear=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in channels]
+        return sum(a*b for a,b in zip(linear,(.2126,.7152,.0722)))
+    def flatten(im):
+        crop=im.crop(bbox)
+        back=Image.new("RGB",crop.size,"white")
+        back.paste(crop,mask=crop.getchannel("A"))
+        return back
+    # Sample dense ink rather than the antialiased fringe, on a white viewing surface.
+    a,b=flatten(before),flatten(after)
+    mask=ink.crop(bbox)
+    values=[]
+    for y in range(mask.height):
+        for x in range(mask.width):
+            if mask.getpixel((x,y))<220:
+                continue
+            v,w=sorted((luminance(a.getpixel((x,y))),luminance(b.getpixel((x,y)))))
+            values.append((w+.05)/(v+.05))
+    values.sort()
+    return {"pixels":len(values),"p10":values[(len(values)-1)//10] if values else None}
 
 
 def delta(a,b):
@@ -71,8 +116,13 @@ def layout(item, size):
             raise ValueError("Deletion requires explicit delete=true")
         return None
     display = item.get("lines",label)
+    keep=item.get("keep_together",[])
+    if not isinstance(keep,list) or any(not isinstance(s,str) or not s.strip() or s not in label or "\n" in s for s in keep):
+        raise ValueError(f"Check protected expressions in {item['id']}")
     if display.replace("\n","") != label.replace("\n",""):
         raise ValueError("Only line breaks may be added to confirmed wording")
+    if any(display.count(s)!=label.count(s) for s in keep):
+        raise ValueError(f"Manual break splits a protected expression in {item['id']}")
     pad = item.get("padding",2)
     if pad < 0 or item["min_px"] < 1:
         raise ValueError("Invalid padding or font size")
@@ -88,7 +138,9 @@ def layout(item, size):
     for pixels in range(item["max_px"],item["min_px"]-1,-1):
         font = ImageFont.truetype(item["font"],pixels,index=item.get("index",0))
         if item.get("wrap") and "lines" not in item:
-            display = wrap_lines(label,draw,font,right-x-2*pad)
+            display = wrap_lines(label,draw,font,right-x-2*pad,keep)
+            if display is None:
+                continue
         gap = max(1,round(pixels*.16))
         a,b,c,d = draw.multiline_textbbox((0,0),display,font=font,spacing=gap,align=align)
         if c-a+2*pad <= right-x and d-b+2*pad <= bottom-y:
@@ -172,6 +224,11 @@ def compose(original, plan, out):
             visible = sum(delta(before_ink,canvas).histogram()[1:])
             if not visible:
                 raise ValueError("Label invisible on restored background")
+            contrast=contrast_measure(before_ink,canvas,ink,bbox)
+            threshold=item.get("min_contrast",spec.get("min_contrast"))
+            if threshold is not None and (not 1<=threshold<=21 or contrast["p10"] is None or contrast["p10"]<threshold):
+                raise ValueError(f"Check text contrast on the restored background for {item['id']}")
+            report.update(contrast_on_white=contrast,keep_together=item.get("keep_together",[]))
             report.update(glyph_coverage=True, visible_ink_pixels=visible,align=align)
             allowed = ImageChops.lighter(allowed,ink)
             report.update(font=font.getname(),pixel_size=font.size,ink_bounds=bbox,lines=display)
@@ -196,6 +253,8 @@ def compose(original, plan, out):
         raise ValueError("Preserve original image and choose a separate output folder")
     canvas.save(dest,**metadata)
     final = Image.open(dest).convert("RGBA")
+    if delta(final,canvas).getbbox():
+        raise ValueError("Saved PNG differs from the composition")
     difference = delta(base,final)
     outside = ImageChops.subtract(difference,support(allowed))
     if outside.getbbox():

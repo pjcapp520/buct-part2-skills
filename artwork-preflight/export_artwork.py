@@ -120,6 +120,37 @@ def vector_policy(c):
             setattr(cls,name,func)
 
 
+def fit_figure_text(fig):
+    """Keep outer titles, labels and panel letters visible without moving data coordinates."""
+    pad=fig.dpi*2/72
+    canvas_width,canvas_height=fig.bbox.width,fig.bbox.height
+    reserved_top,reserved_bottom=canvas_height,0.
+    for label in fig.texts:
+        if not label.get_visible() or not label.get_text().strip():
+            continue
+        renderer=fig.canvas.get_renderer()
+        bounds=label.get_window_extent(renderer=renderer)
+        factor=min(1.,(canvas_width-2*pad)/max(1,bounds.width),(canvas_height-2*pad)/max(1,bounds.height))
+        if factor<1:
+            points=label.get_fontsize()*factor*.98
+            if points<5:
+                raise ValueError("Outer label needs more space or an approved line break")
+            label.set_fontsize(points)
+            bounds=label.get_window_extent(renderer=renderer)
+        dx=max(pad-bounds.x0,min(0.,canvas_width-pad-bounds.x1))
+        dy=max(pad-bounds.y0,min(0.,canvas_height-pad-bounds.y1))
+        if bounds.y1>canvas_height or bounds.y0>canvas_height*.91:
+            reserved_top=min(reserved_top,bounds.y0+dy-2*pad)
+        elif bounds.y0<0 or bounds.y1<canvas_height*.09:
+            reserved_bottom=max(reserved_bottom,bounds.y1+dy+2*pad)
+        if abs(dx)+abs(dy)>.01:
+            transform=label.get_transform()
+            x,y=transform.transform(label.get_unitless_position())
+            label.set_position(transform.inverted().transform((x+dx,y+dy)))
+    fig.canvas.draw()
+    return reserved_bottom/canvas_height,reserved_top/canvas_height
+
+
 def arrange(fig,c):
     source_w,source_h=fig.get_size_inches()
     w=float(c["width_mm"])/MM
@@ -155,14 +186,21 @@ def arrange(fig,c):
     except (RuntimeError,ValueError):
         pass
     fig.canvas.draw()
+    lower,upper=fit_figure_text(fig)
     # Fit side legends and decorated axes into the fixed canvas without tight-cropping the page.
-    for _ in range(4):
+    for _ in range(6):
         extent=fig.get_tightbbox(fig.canvas.get_renderer())
         if not extent:
             break
         pad=1.8/72
         lx,by=max(0.,pad-extent.x0)/w,max(0.,pad-extent.y0)/h
         rx,ty=max(0.,extent.x1+pad-w)/w,max(0.,extent.y1+pad-h)/h
+        if lower or upper<1:
+            for axis in fig.axes:
+                bounds=axis.get_tightbbox(fig.canvas.get_renderer())
+                if bounds is not None:
+                    by=max(by,lower-bounds.y0/fig.bbox.height)
+                    ty=max(ty,bounds.y1/fig.bbox.height-upper)
         if max(lx,by,rx,ty)<1e-4:
             break
         if lx+rx>.7 or by+ty>.7:
@@ -174,6 +212,7 @@ def arrange(fig,c):
             ax.set_position((lx+x*(1-lx-rx),by+y*(1-by-ty),a*(1-lx-rx),b*(1-by-ty)))
             ax.set_in_layout(True)
         fig.canvas.draw()
+    fit_figure_text(fig)
     return w,h
 
 
@@ -220,6 +259,9 @@ def pdf_info(path):
         page=doc[0]
         pix=page.get_pixmap(matrix=fitz.Matrix(1,1),alpha=False)
         fonts=page.get_fonts(full=True)
+        clipped=[list(span[1]) for span in page.get_bboxlog() if span[0]=="fill-text" and
+                 (span[1][0]<-1.1 or span[1][1]<-1.1 or span[1][2]>page.rect.width+1.1 or
+                  span[1][3]>page.rect.height+1.1)] if hasattr(page,"get_bboxlog") else []
         text=page.get_text().strip()
         if not fonts and not text:
             style="outline"
@@ -246,7 +288,7 @@ def pdf_info(path):
             width_mm=page.rect.width*MM/72,height_mm=page.rect.height*MM/72,fonts=style,
             min_line_width_pt=min(strokes,default=None),dpi=min(images,default=None),image_dpis=images,
             transparency="present" if alpha else "none",font_names=[f[3] for f in fonts],
-            searchable_characters=len(text),paths=len(drawings))
+            searchable_characters=len(text),paths=len(drawings),edge_text_runs=len(clipped))
 
 
 def eps_info(path):
@@ -279,6 +321,8 @@ def eps_info(path):
 def report(c,path):
     fmt=c["format"]
     m={"TIFF":raster,"PDF":pdf_info,"EPS":eps_info}[fmt](path)
+    if m.get("edge_text_runs"):
+        print("Check PDF text at page edge, potentially clipped runs",m["edge_text_runs"],file=sys.stderr)
     m["file_size_mb"]=path.stat().st_size/(1024*1024)
     tests={}
     def test(k,expect,predicate):

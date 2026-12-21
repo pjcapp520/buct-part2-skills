@@ -5,89 +5,35 @@ description: 把跨表科研数据整理、统计、绘图和汇报串成可重�
 
 # 从数据库到报告的分阶段分析
 
-先明确分析单位、查询范围、表间关系和比较方向。将数据源、排除清单、检验输入、每个图形标记及报告逐行连起来。单独核算至少一个结果并记录允许的数值误差。
+## 先读工单
 
-双条件配对图使用 plot=paired、design=paired、pair_id 和 order。统计可按相反方向比较，程序逐对核对图上连接的行。statistics.json 中 raw_ids_with_condition 表示有条件记录的全部 ID，raw_missing_all_endpoints 表示测量全缺的 ID，observed_ids 只计进入分析的 ID。区分读取后从 0 起的 source_index 与分析表从 1 起的 _row。独立设计的 summary 不适用于配对差值。
+读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
 
-## 独立复核交付物
+    S=/skills/weekly-skill
+    mkdir -p /app/work /app/output
+    cd /app/work
+    python "$S/check_case.py" /input/case.json --plan worklist.json
 
-运行结束后用 `python "$S/pipeline.py" --verify /app/work/run` 复核同一个运行目录。verification.json 记录生成时核对的原始行数、绘图记录数、比较数和文件数。复核会重读清洗表、排除记录、标记、统计结果和比较表，检查原始行号集合是否恰好覆盖一次、图上读数与组别是否匹配、比较方向及原始和校正 p 值是否一致，还会核对成图、图注和报告的文件摘要。
+逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
 
-如果调整了说明文字，保留该轮完整输出，把工单要求的汇报版另存并标注依据，重新核读所有引用的数字。若结果发生变化，查清源版本、字段转换和分析选择后重新生成下游文件。核验失败时保留差异，不能只刷新摘要。
+## 保持统计、图件与报告使用同一批记录
 
-## 用初始计划和输入复核一次
+使用 Python 3.10+、NumPy、pandas、SciPy 1.11+、Matplotlib、Pillow，Excel 另需 openpyxl。先明确产物、输入版本、观测单位和排除口径。只读查询 SQLite 时保留完整 SQL、参数和稳定排序。若同时给出快照，先按参考文档比较行的多重集合，禁止重复拼接。
 
-保存执行时的 JSON 计划。回到相同的工作目录运行 python pipeline.py --verify OUT config.json，依次核对输出文件、规范化计划、主表及可选关联表，再核对行号、分组、测量值和比较方向。计划按解析后的字段排序取摘要，字段顺序或缩进变化无影响。计划内 SQL、参数、单位、分组顺序、作图设置的变化均需重新确认。SQLite 请用静止的一致快照。
+    python "$S/pipeline.py" plan.json run
+    python "$S/pipeline.py" --verify run plan.json
 
-verification.json 的 checked_plan_and_inputs 为真表示生成时已核对输入。后续只拿到交付目录，可用 python pipeline.py --verify OUT 核对内部一致性，明确记录缺少源文件的限制。摘要用于发现意外漂移，审计文件另存一份。任一核验失败，定位变化后从干净目录按计划重新生成，勿覆盖原证据。
+1. 在 plan.json 填 file、numeric、group、value、design、plot、xlabel、ylabel 和适用的 x。逐步检查导入行数、连接基数、重复键及未匹配项。分析集按本次绘图所需字段取完整记录。若统计问题需要更宽的样本集，独立建表并清楚标注各分母。
+2. 需要连续变量相关性时，给 associations 列出预测量并在 numeric 声明。默认 Pearson，秩相关可设 association_method=spearman。不同变量缺失会改变配对数。线性散点可加 marginal_bins 生成分组边缘分布。该汇总只描述所选样本，不能单凭相关系数推断因果。
+3. 复核程序从 analysis.csv 独立重算 Pearson 系数，逐项核对相关样本行号，从 marks.csv 重数边缘分布。对照 statistics.json、contrasts.csv 和 report.md，抽取一个关键结论从原始表独立重算。确认结果连同代码可以从干净目录复现。出现不一致时先定位输入、计划、输出或选择口径的变化。
 
-## 开始工作
+打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
 
-以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+## 交付前复核
 
-```sh
-S=/skills/weekly-skill
-mkdir -p /app/work /app/output
-cd /app/work
-python "$S/check_case.py" /input/case.json --plan worklist.json
-```
+逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
 
-在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
+    python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
+    python "$S/check_case.py" /input/case.json /app/output
 
-## 固定分析问题与执行计划
-
-先列产物清单，将每条工单要求映射到输入、变换、验证量、输出文件和失败后的可用部分。记录真实样本单位、组别、时间与筛选窗口，锁定数据版本和分析口径。明确描述、解释或预测目标。
-
-## 从真实数据建表
-
-1. 先查数据字典、快照版本、许可来源、测量单位、实验单位、键、重复测量和字段缺失码。核对 CSV 分隔、编码和首行是否为表头。列名两侧空白、科学计数法、前导零、异名映射均须有记录。分别统计空串、未测、低于检出限和真正的 0。比较独立 ID 与行数，重复值可能是独立观察。认真保留明确指定的来源变体。
-2. SQLite 先查 sqlite_master 与 PRAGMA table_info，确认字段类型、单位和行粒度。显式 SELECT、表别名、连接键、ORDER BY，参数化过滤。连接前后对比行数、键基数、未匹配键和 NULL。独立 GROUP BY COUNT/AVG 与 Python 对账。快照和数据库若表示相同观测，按键定位差异，禁止拼接双计数。缺表、权限或查询错误要保留错误和受影响范围，仅经任务允许才切换来源。
-3. 每行保留源定位。核对缺失前后各组 n，按物理范围和 IQR 标注疑点。先查单位、转录或批次，再按明确规则决定保留或排除，比较包含/排除的敏感性。每个过滤步骤保留原因、前后行数及受影响 ID。ID 一般不作连续变量。清洗规则、运行脚本、输入哈希、版本和命令随结果交付，源快照按授权保存。
-4. `source.py` 读取 UTF-8 CSV/TSV、SQLite 只读 SELECT 或有指定 sheet 的 XLSX。配置 file 为实际路径，numeric 列出要转换的数值列，missing 为确证的数值缺失码数组，missing_by_column 提供逐列配置并优先采用，keys 为待核对键数组。SQLite 另给 sql 和可选 params。CSV 可给 encoding、delimiter。脚本遇非法数值或空表会停止。先按原始行号追溯，修复映射后重跑。其余任务特有字段、分组、查询和推断由你据实补写到工作脚本。运行前把下列示例配置改为本次真实合同；命令里的相对路径从当前工作目录解析。
-
-## 检查点
-
-1. 读入后核查 import.json。多来源先按键和版本匹配，基数异常或冲突写差异表后停在本步。unique_by 声明预期唯一键，冲突会输出 key-conflicts.csv。按工单另写清洗脚本，逐行标明原值、单位换算、异常证据与动作，保留未处理快照。避免将明显不同的批次强行合并。
-2. 基础调用 `python "$S/pipeline.py" plan.json /app/work/run1`。Python 3.10+，安装 `python -m pip install "pandas>=2" "numpy>=1.24" "scipy>=1.10" "matplotlib>=3.7" "Pillow>=9"`，XLSX 另需 openpyxl。脚本按分组、响应及需要的 x 做共同完整行分析，额外导出缺失行和分析表。若各分析分母不同，拆为多个计划，分别标 n 及原因。校正空串键和重复单位后再运行。
-3. contrasts.py 复算按组描述、四分位数和诊断。design 缺省 describe，只有契合设计时才用 independent（Welch）或 paired（明确 pair_id 的配对 t），两两比较给出前组减后组的差、单项区间与 Holm p。核查独立性、残差、异方差、离群影响；多组按要求加总体检验。相关、回归或预测另存工作脚本，分训练/验证后再拟合变换，按组切分避免泄漏。固定种子，保留误差与失败模型。
-4. plot.py 取同一分析表绘制 distribution、scatter 或 trend。注明测量单位、坐标、样本量、误差定义与图注，复核真实导出图。脚本会比较统计各组 n、绘图各组 n 与原表行数。额外用独立 SQL 或原表重算关键值，记录容差。正文从 statistics.json 回填，解释幅度、不确定性和观察性边界。report.md 是基础报告，按任务合入解释、图注、查询、限制和复跑说明。
-5. 从空工作目录重跑，核对主键集合、行数、关键值、图注与摘要。仅保留被授权的快照和合同要求的产物，连同代码、配置、查询、依赖版本、异常账本一起交付。来源或规则有变即重算下游。断点失败要标出最后有效产物与受影响结论。
-
-## 按工单执行与回查
-
-根据键和数据字典区分两种情况。同一批记录的 CSV 和 SQLite 导出应先对账并只选一个来源。给主表补充字段时，在主计划内增加 "lookup":{"file":"groups.csv","on":["code"],"columns":["label"]}。左右键名须一致，标识符先按字典统一类型。查找表必须每键至多一条，新增列名不得覆盖原字段。左连接保留主表行序和数量。发现主表键未匹配默认停止，若工单允许保留未知组，可在 lookup 内显式设 allow_unmatched 为 true。检查 import.json 的 unmatched_rows、unused_lookup_keys 和 rows_after。
-
-归档两份来源的 SHA-256、字段映射和查询。对照 analysis.csv、missing-fields.csv、contrasts.csv、series.csv 和 report.md，检查每个数值的分母。独立设计可指定 unit_id。报告中的排除数以原表为基准，population.used_rows 为实际分析行数，配对比较另看逐对分母。按工单取必要材料，保留核验脚本，交付前用干净目录复跑。
-
-## 同一份数据有两种载体时
-
-运行 python "$S/source.py" compare.json /app/work/compare。示例配置如下。
-```json
-{"left":{"file":"snapshot.csv"},"right":{"file":"copy.sqlite","sql":"SELECT code, amount FROM measurements ORDER BY code"},"columns":{"id":"code","mass":"amount"},"numeric":["mass"],"missing_by_column":{"mass":["ND"]}}
-```
-columns 从左列映射到右列，覆盖所有待比较字段。标识符保留前导零。numeric 和确证的缺失码用左列名写在根层。两个来源按映射后的行值与出现次数比对，行序不同可以相等。必须先确认版本、单位、粒度与空值口径，SQL 数值读取遵循驱动实际精度。检查 reconciliation.json 的两份哈希、查询、行数和匹配数。差异会写入 differences.csv 并以非零状态退出，按两侧记录号查证。禁止合并同一份观测的两种副本。若仅有一个来源，按实际工单分析并如实说明无法交叉核对。
-
-## 操作细节与复核
-
-可用 missing_by_column 逐列声明缺失码，缺失行的 _row 从 1 开始，_missing_fields 列明原因。趋势图保留已知横坐标上的缺测断点。每次运行都重新打开 marks.csv，按 source_index 对照分析行，用独立求和复核各组均值。audit.json 保存输入和关键中间件摘要。重跑时比对摘要、分组样本数及均值，发现差异从首次变化的步骤回溯。
-
-test 缺省 mean，三组独立样本额外计算 Welch ANOVA。次序问题可按预先确定的设计用 rank，独立组给 Mann–Whitney U 与 Cliff δ，配对给 Wilcoxon 符号秩与非零差的配对秩二列相关，需先核查差值对称性。bootstrap_reps 缺省 2000，seed 缺省 213。按组或非零整对估计单项百分位区间。退化、小样本或并列较多时优先解释不确定性。report.md 给比较方向、区间和 Holm 校正，最终用真实课题语言解释效应、单位、样本限制及外推边界。
-
-## 最小调用示例（合成）
-
-demo.csv 表头 sample,arm,y，三行分别为 s1,A,2 与 s2,A,4 与 s3,B,6。下列内容保存成 plan.json，执行第 2 步。示例报告 A 组均值 3，B 组 n=1，样本标准差不可估，图与表共 3 行。
-
-```json
-{"file":"demo.csv","unique_by":["sample"],"numeric":["y"],"group":"arm","value":"y","plot":"distribution","xlabel":"Arm","ylabel":"Mass (g)","design":"describe"}
-```
-
-## 回读与交付
-
-把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
-
-```sh
-python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
-python "$S/check_case.py" /input/case.json /app/output
-```
-
-第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。
+第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。

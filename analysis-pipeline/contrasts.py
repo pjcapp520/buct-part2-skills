@@ -144,6 +144,54 @@ def influence(a,b,paired,rows):
             "both_signs":bool(estimates.min()<0<estimates.max())}
 
 
+def associations(df,spec):
+    """Reconcile complete pairs per predictor with a centered-sum calculation."""
+    requested=spec["associations"]
+    outcome=spec["value"]
+    if (not isinstance(requested,list) or not requested or outcome in requested
+            or len(set(requested))!=len(requested)):
+        raise ValueError("List distinct numeric predictors other than the outcome")
+    if spec.get("design")=="paired":
+        raise ValueError("Use independent units for correlations or first derive a per-unit endpoint")
+    order=spec.get("association_method","pearson")
+    if order not in ("pearson","spearman"):
+        raise ValueError("Choose pearson or spearman")
+    rows=[]
+    for key in requested:
+        if not pd.api.types.is_numeric_dtype(df[key]):
+            raise ValueError(f"Declare {key} numeric first")
+        pair=df[[key,outcome]].dropna()
+        x,y=pair.to_numpy(float).T
+        n=len(pair)
+        row={"predictor":key,"outcome":outcome,"method":order,"paired_rows":n,
+             "source_indices":[str(j) for j in pair.index],"excluded":len(df)-n}
+        rows.append(row)
+        if n<3 or np.ptp(x)==0 or np.ptp(y)==0:
+            row["reason"]="fewer than three pairs or constant variable"
+            continue
+        a,b=(stats.rankdata(x),stats.rankdata(y)) if order=="spearman" else (x,y)
+        a,b=a-a.mean(),b-b.mean()
+        r=float(np.dot(a,b)/math.sqrt(float(a@a)*float(b@b)))
+        calc=stats.spearmanr(x,y) if order=="spearman" else stats.pearsonr(x,y)
+        if not math.isclose(r,float(calc.statistic),abs_tol=1e-10):
+            raise ValueError("Recheck precision of centered and library correlations")
+        row["coefficient"]=float(calc.statistic)
+        if spec.get("design")=="independent":
+            if order=="pearson":
+                row["p"]=float(calc.pvalue)
+                if n>3:
+                    ci=calc.confidence_interval(confidence_level=spec.get("confidence",.95))
+                    row["fisher_pointwise_ci"]=[float(ci.low),float(ci.high)]
+            elif n>500:
+                row["p"]=float(calc.pvalue)
+                row["p_method"]="asymptotic two-sided"
+            else:
+                row["p_note"]="Descriptive rank correlation only. Small-sample inference needs a prespecified valid method."
+    holm(rows)
+    return {"scope":"Pooled available cases per predictor, distinct from group contrasts",
+            "planned":len(rows),"rows":rows}
+
+
 def analyze(df, spec):
     group, value = spec["group"], spec["value"]
     complete = df[group].notna() & df[group].astype(str).str.strip().ne("") & df[value].notna()
@@ -171,6 +219,8 @@ def analyze(df, spec):
         if units.isna().any() or units.eq("").any() or units.duplicated().any():
             raise ValueError("An independent unit is missing or repeated. Inspect clustering or pairing.")
         report["unit_id"]=spec["unit_id"]
+    if "associations" in spec:
+        report["associations"]=associations(obs,spec)
     if design == "describe":
         return report
     if design not in ("paired", "independent") or len(groups) < 2:

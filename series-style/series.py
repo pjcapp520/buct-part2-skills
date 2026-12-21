@@ -189,6 +189,51 @@ def lock_nodes(root,protected,edited=()):
     return result
 
 
+def check_inheritance(root,binds,roles):
+    """Check presentation attributes and inline styles in static SVG groups."""
+    by_id={e.get("id"):e for e in root.iter() if e.get("id")}
+    records=[]
+    for item in binds:
+        role=roles[item["role"]]
+        keys=role.get("verify_descendants",[])
+        if not keys:
+            continue
+        if (not isinstance(keys,list) or not set(keys)<=role.get("style",{}).keys()
+                or set(keys)&{"rx","ry"} or root.find(".//"+SVG+"style") is not None):
+            raise ValueError("Use inherited role properties and inline CSS before verifying descendants")
+        expected={k:str(role["style"][k]).strip() for k in keys}
+        count=Counter()
+        def visit(node,parent):
+            tag=node.tag.rsplit("}",1)[-1]
+            if tag in ("defs","title","desc","metadata","clipPath","mask","marker","pattern"):
+                return
+            if tag in ("use","image","symbol"):
+                raise ValueError(f"Inspect referenced content in {item['id']} separately")
+            inline={key.strip():value.strip() for text in node.get("style","").split(";") if ":" in text
+                    for key,value in [text.split(":",1)]}
+            current={}
+            for key,val in expected.items():
+                actual=inline.get(key,node.get(key,"inherit")).strip()
+                if actual=="inherit":actual=parent.get(key)
+                current[key]=actual
+                if tag in ("svg","g","a") or (tag=="text" and not (node.text or "").strip() and len(node)):
+                    continue
+                if (key.startswith("font-") or key=="letter-spacing") and tag not in ("text","tspan","textPath"):
+                    continue
+                if key=="fill" and tag=="line":
+                    continue
+                if actual!=val:
+                    raise ValueError(f"Child style override in {item['id']}, {node.get('id',tag)}, {key}={actual}")
+                count[key]+=1
+            for child in node:
+                visit(child,current)
+        visit(by_id[item["id"]],{})
+        if any(count[k]==0 for k in expected):
+            raise ValueError(f"No applicable children for role {item['role']}")
+        records.append({"id":item["id"],"role":item["role"],"matched":dict(count),"expected":expected})
+    return records
+
+
 def check_swatches(png, samples):
     if not samples:
         return []
@@ -362,6 +407,7 @@ def build(plan, out):
             raise ValueError("Choose a separate output directory")
         tree.write(target,encoding="utf-8",xml_declaration=True)
         saved = read_svg(target)
+        inheritance=check_inheritance(saved.getroot(),binding,spec["roles"])
         if geometry(saved.getroot(),replaced) != fingerprint:
             raise ValueError("Geometry outside the approved icons changed")
         if lock_nodes(saved.getroot(),protected)!=protected:
@@ -373,6 +419,7 @@ def build(plan, out):
         records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
                         "protected_nodes":protected,"protected_pixels":checked,"viewBox":root.get("viewBox"),"color_samples":swatches,
                         "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
+                        "verified_inheritance":inheritance,
                         "role_counts":dict(usage),"stage_counts":dict(counts), "geometry_sha256":fingerprint,
                         "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
     if used_terms!=set(terms):

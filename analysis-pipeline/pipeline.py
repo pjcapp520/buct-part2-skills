@@ -48,6 +48,23 @@ def verify(out,cfg=None):
     if sorted(int(mark["source_index"])+1 for mark in marks)!=sorted(selected):
         raise ValueError("Reconcile plotted records")
     stats=json.loads((out/"statistics.json").read_text(encoding="utf-8"))
+    if audit["export"].get("marginal_bins"):
+        for entry in read("marginals.csv"):
+            lo,hi=map(float,(entry["low"],entry["high"]))
+            actual=[float(m[entry["field"]]) for m in marks if m["_series"]==entry["series"]]
+            count=sum(lo<=x<hi or (entry["right_closed"]=="True" and x==hi) for x in actual)
+            if count!=int(entry["count"]):
+                raise ValueError("Recheck marginal bin counts using plotted records")
+    for row in stats.get("associations",{}).get("rows",[]):
+        key=row["predictor"]
+        complete=[(i,r) for i,r in selected.items() if r[key]!=""]
+        if {str(i-1) for i,r in complete}!=set(row["source_indices"]) or len(complete)!=row["paired_rows"]:
+            raise ValueError(f"Recheck paired sample for {key}")
+        if "coefficient" in row and row["method"]=="pearson":
+            from statistics import correlation
+            coef=correlation([float(r[key]) for i,r in complete],[float(r[value]) for i,r in complete])
+            if not math.isclose(coef,row["coefficient"],abs_tol=1e-10):
+                raise ValueError(f"Pearson coefficient mismatch for {key}")
     comparisons=read("contrasts.csv")
     if len(comparisons)!=len(stats.get("comparisons",[])):
         raise ValueError("Saved contrast count differs")
@@ -191,6 +208,21 @@ def run(cfg, out):
         for comp in stats["comparisons"]:
             a,b=comp["first_minus_second"]
             lines.append(f"- {a} − {b} — "+comp["pointwise_vs_margin"].replace("_"," "))
+    if "associations" in stats:
+        lines+=["","## Associations","",stats["associations"]["scope"]+".",
+                "These coefficients describe association. Differences between groups can influence the pooled coefficient."]
+        for rel in stats["associations"]["rows"]:
+            label=f"- {rel['predictor']} vs {rel['outcome']} ({rel['method']}, n = {rel['paired_rows']})"
+            if "coefficient" not in rel:
+                lines.append(label+" unavailable, "+rel["reason"]+".")
+                continue
+            line=label+f", coefficient = {rel['coefficient']:.5g}"
+            if rel.get("fisher_pointwise_ci"):
+                lo,hi=rel["fisher_pointwise_ci"]
+                line+=f", pointwise {stats['confidence']:.1%} Fisher CI [{lo:.5g}, {hi:.5g}]"
+            if "p_holm" in rel:
+                line+=f", p = {rel['p']:.5g}, Holm p within predictors = {rel['p_holm']:.5g}"
+            lines.append(line+".")
     lines += ["",f"Excluded {excluded} records. See missing-fields.csv for source record numbers and reasons.",
               f"Input SHA-256 {audit['sha256']}."]
     if "lookup" in audit:
@@ -203,6 +235,8 @@ def run(cfg, out):
         digests[name]=hashlib.sha256((out/name).read_bytes()).hexdigest()
     if plot.get("grayscale_preview"):
         digests["grayscale.png"]=hashlib.sha256((out/"grayscale.png").read_bytes()).hexdigest()
+    if plot.get("marginal_bins"):
+        digests["marginals.csv"]=hashlib.sha256((out/"marginals.csv").read_bytes()).hexdigest()
     write_json(out/"audit.json",checks)
     write_json(out/"verification.json",verify(out,cfg))
     print(checks)

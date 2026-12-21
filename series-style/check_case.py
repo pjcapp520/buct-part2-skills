@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 import math
+import zlib
+import xml.etree.ElementTree as ET
 import tempfile
 import zipfile
 from pathlib import Path
@@ -60,10 +62,48 @@ def fields(contract):
     return {}
 
 
+def validate_png(path):
+    """Check PNG structure and chunk integrity without large decoded images."""
+    with path.open("rb") as f:
+        f.read(8)
+        data_seen=False
+        for index in range(100000):
+            size=f.read(4)
+            tag=f.read(4)
+            if len(size)!=4 or len(tag)!=4 or (index==0 and tag!=b"IHDR"):
+                raise ValueError(f"Incomplete PNG {path.name}")
+            remaining=int.from_bytes(size,"big")
+            if tag==b"IHDR" and (index!=0 or remaining!=13):
+                raise ValueError("Invalid PNG header")
+            checksum=zlib.crc32(tag)
+            if tag==b"IDAT" and remaining:
+                data_seen=True
+            if tag==b"IEND" and remaining:
+                raise ValueError("Invalid PNG end marker")
+            while remaining:
+                block=f.read(min(1024**2,remaining))
+                if not block:
+                    raise ValueError(f"Truncated PNG {path.name}")
+                remaining-=len(block)
+                checksum=zlib.crc32(block,checksum)
+            if f.read(4)!=checksum.to_bytes(4,"big"):
+                raise ValueError(f"PNG checksum failure in {path.name}")
+            if tag==b"IEND" and data_seen:
+                return
+    raise ValueError(f"Check PNG chunk sequence {path.name}")
+
+
 def inspect_file(path):
     suffix=path.suffix.lower()
     if suffix==".json":
         read_json(path)
+    elif suffix==".svg":
+        try:
+            root=ET.parse(path).getroot()
+        except ET.ParseError as error:
+            raise ValueError(f"Invalid SVG {path.name}") from error
+        if root.tag.split("}")[-1]!="svg" or not len(root):
+            raise ValueError(f"Missing SVG content in {path.name}")
     elif suffix in (".pptx",".docx",".xlsx"):
         entry={".pptx":"ppt/presentation.xml",".docx":"word/document.xml",".xlsx":"xl/workbook.xml"}[suffix]
         if not zipfile.is_zipfile(path):
@@ -76,6 +116,12 @@ def inspect_file(path):
         with path.open("rb") as stream:
             if not stream.read(12).startswith(magic[suffix]):
                 raise ValueError(f"Unexpected header in {path.name}")
+            if suffix==".png":
+                validate_png(path)
+            if suffix==".pdf":
+                stream.seek(max(0,path.stat().st_size-4096))
+                if b"%%EOF" not in stream.read():
+                    raise ValueError(f"Missing PDF trailer in {path.name}")
 
 
 def validate(value, spec, label, out, problems):

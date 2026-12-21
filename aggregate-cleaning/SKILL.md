@@ -5,72 +5,34 @@ description: 按数据字典和逐指标单位规则清洗科研汇总表，保�
 
 # 科研汇总表的逐格清洗与追溯
 
-先写出各列单位、缺失码、重复键与保留规则。选一条临界值和一条常规值手算，再批量执行。把原表、修复值、未决记录和每列分母连到同一条源记录。
+## 先读工单
 
-单位混在数值里时只对经确认的列设 "embedded_unit":true。目标单位和 units 字典用同一套记号，匹配最长已知后缀。单位列与单元格冲突会记为 unit_conflict。全角十进制数可以解析，上标、脚注和无法说明的数量级逐一回看，不将 10³ 读成 103。qc.json 的 duplicate_details.numeric_agreement 反映同键同字段换算后的数值关系，数值相同不代表同一观察。
+读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
 
-## 判定重复记录前先确认指标相同
+    S=/skills/weekly-skill
+    mkdir -p /app/work /app/output
+    cd /app/work
+    python "$S/check_case.py" /input/case.json --plan worklist.json
 
-长表中的一个样本可以有多个指标。对同一个键的不同指标，哪怕数值与单位完全一致，numeric_agreement 也会写为 different_metrics。先查工单是否要求把指标加入业务键。对被判为同一指标的记录，仍须另核时间点、分组、分母、干预和原始来源，不能仅按数字去重。
+逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
 
-回读 qc.json 中的 reread，unchanged_records 应等于原数据记录数，fields_checked 应等于记录数乘本次指定字段数，quality_groups 应等于质量表分层数。程序对照落盘表中的每个原字段、规范值、单位、状态和分类计数。表结构变动后从只读来源重跑。
+## 从原始单元格追到汇总值
 
-## 先查缺失的键，再判断哪些行可能重复
+1. 确定一行代表的原始记录、业务键和测量字段。把缺失码、检出限、源单位、换算系数和允许范围写入 rules.json。每条规则标明字典或工单依据。脚本用 Python 3.10+ 标准库读取 CSV 或 TSV，Excel 要先按指定工作表无损转录并留坐标。
+2. 执行清洗，保留单元格级记录。先核对原行数与 cleaned.csv，再查 cells.csv 的原值、单位、转换结果和状态。对照 exceptions.csv 逐个判断冲突，禁止把未知单位、未测、低于检出限直接置零。
 
-键字段按 NFC 和去首尾空白比较，默认保留大小写、前导零、全角形式与上下标。只有字典明确允许时才设 casefold_keys。若样本号中 NA 表示缺失，给规则加 "missing_keys":{"sample":["NA"]}。此设置仅影响该键，不会把其他列里的 NA 一并清空。空白键始终缺失。
+    python "$S/clean.py" raw.csv rules.json cleaned
 
-在 qc.json 内按 missing_key_fields 定位缺失分量。compatibility_collisions 记录经兼容规范化会混淆的不同键，exceptions.csv 中用 key_compatibility_review 标出。逐条回看原标识，确认 A²、A2 等是否代表同一试样。即使测量值相等也不自动合并。
+3. 若需按批次或站点复盘，在规则中加入 "summarize_by":["site","batch"]。by_group.csv 逐字段、指标和目标单位列出记录号、有效数、删失数、其他无值数和均值。分组保留源文本。mean_all_numeric_rows 是所有保留数值行的均值，含待裁定重复记录。按 review_key_records 确认冲突与缺键，独立样本统计须在裁定后另算。
+4. 用质量表重算分母和各状态数量，抽取一个正常值、一个转换值及一个异常值反查原行。以 qc.json、规则和源表摘要说明哪些记录改过、哪些仍待定。
 
-## 开始工作
+打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
 
-以工单的原始字段、语言、文件名和验收标准为准。先读 /input/case.json、任务说明和实际附件，核对资源清单中的工具和限额。输入保留原件，示例只演示调用。以下命令在评测环境使用，其他位置相应调整路径。
+## 交付前复核
 
-```sh
-S=/skills/weekly-skill
-mkdir -p /app/work /app/output
-cd /app/work
-python "$S/check_case.py" /input/case.json --plan worklist.json
-```
+逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
 
-在 worklist.json 逐项补验收依据。字段名中的 [] 表示数组成员，required_here 只描述该层要求。文件缺失或摘要不一致时先复核路径和版本，登记受影响的结论。每轮用独立工作目录，保留前次核验结果。先生成工单指定实物，再核对内容与证据，最后填写结果文件。
+    python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
+    python "$S/check_case.py" /input/case.json /app/output
 
-## 从工单建立可逆规则
-
-先找实际清洗工单、字典、各指标 QC、表注和数据快照。区分已发表汇总行和逐个观察值。汇总行只按工单修复存储或转录问题，禁止还原个体、补造缺失、推算总体或把跨行统计当作实验推断。以可见来源判定，绝不依赖假定存在的金标准文件。
-
-1. 保存源文件哈希、编码、分隔符、表头、键和行列对照。保留空格、引号、前导零及原始字符串。SQLite 只读检查表结构和行数，显式取键并按稳定主键导出，区分 NULL 和空串。多行表头、脚注、合并单元格先显式转成带源行列的长表。来源补充的单元格要标注来源。
-2. 按指标分开定义期望单位、允许的同量纲单位、倍率和偏移、缺失码、物理范围、有效位、方向、分母及判废顺序。百分数与比例、mg 与 µg、SD 与 SE、浓度与总量先看表注；无换算依据留空并记录冲突。标准化仅用于匹配，原文另存。日期先标明地区与时区。小数逗号、千分位、科学计数法、破折号及正负号逐类处理。对小于检出限的数保存限定符和阈值，不能直接用阈值参与求均值。
-3. 执行 `python "$S/clean.py" raw.csv rules.json /app/work/audit`。Python 3.10+ 标准库，无安装项。keys 用工单业务键，casefold_keys 仅在大小写无意义时启用，编号永远保留字符串。fields 按列给规则，unit_column 指定原单位列或用 source_unit 常量。units 为源单位到目标单位的 [倍率,偏移]，用十进制字符串。长表可在字段中设 metric_column 及 metrics 字典逐指标选规则。配置中的单位写成 NFKC 标准化后的字符。min/max 为闭区间，decimal 可设为逗号。缺失码清单按指标完整填写。
-4. `cells.csv` 输出记录序号、键、字段、原值、规范化单位、目标值和状态。`qc.json` 给出哈希、字段清单、各状态数量和候选重复组。记录序号从第一条数据起算，跨行 CSV 按记录计。对候选键逐列比对，精确重复按明确优先级留主副映射，冲突记录等待裁定。区间外值保留原文；若工单要求仅警告则另列原数及标记。有明确可逆修复依据才回填，记录公式和证据。分布异常只提示复核。
-5. 按合同透视为清洗表、异常清单、规则表、字段级质量报告及可重跑代码。核对原记录数等于保留加可解释剔除，各指标有效/无效/缺失分母闭合，按键回查每个转换值及逆算误差。异常率按字段适用范围计。同量纲可画修复前后分布，标注 n 和单位；证据不足只报告差异。用冻结原表重跑比较业务输出。脚本只处理明确字典中的数值列，特殊脚注、复合不等式和来源裁决需在工作脚本中显式实现。
-
-## 按工单执行与回查
-
-按工单先给每个指标定义原始存储形式、换算公式和可保留的数值范围，再处理原始字符串。比如限定值 <3 mg 统一到 g 时，qualifier 存 <，normalized_limit 存 0.003，normalized 留空。无法确认阈值或单位时同时保留原串与问题标记。未检出不等同于缺测或零。对已发表的汇总统计，不据此重建原始个体或做总体推断。
-
-打开 quality.csv，逐列、逐指标、逐单位核对 records = usable_numeric + without_numeric，再按 status_counts 区分缺失、截尾和异常。without_numeric_rate 只表示无可用数值占比。exceptions.csv 按单元格列出全部复核理由，同一格可有多种原因，不能重复累计。工单允许分布检查且各行可比时才在规则根层显式设 "iqr_review":true，至少四个有效值且四分位距为正才按 1.5 倍四分位距提示复核。原有数值保留。用 qc.json 中的摘要检查处理后文件是否变化。
-
-## 操作细节与复核
-
-除逐单元格账本外，cleaned.csv 保留每个原始字段和记录，增加 _source_record、_duplicate_group 以及每个选定列的 __value、__unit、__qc。只有 valid 或 converted 的结果可以在复核后进入下游。__unit 表示目标单位，原单位仍在原列。若某单位不可识别，规范值留空，绝不将空值填零。
-
-按 qc.json 的 duplicate_details 复核 exact_repeat 和 different_raw_values。后者列出原始记录之间有差异的字段，同值异写也要列明。检查 incomplete_keys，禁止把缺失键归成同一个对象。规则字典在 Unicode 规范化后键冲突会停止。清洗表只追加列，如需去重，按工单另存保留行与被排除行的映射。
-
-## 最小调用示例（合成）
-
-`raw.csv` 内容为 `id,mass,u` 表头与 `007,5,mg` 一行。下面存为 rules.json 后执行第 3 步，示例输出的原值为 5，目标为 0.005 g，状态 converted，键仍为 007。
-
-```json
-{"keys":["id"],"fields":{"mass":{"unit_column":"u","target":"g","units":{"mg":["0.001","0"]},"missing":{"":"missing","ND":"undetected"},"min":0}}}
-```
-
-## 回读与交付
-
-把工单要求的成品放入 /app/output。中间结果按需留在工作目录。核对每个路径在交付目录内存在且能重新打开，按原始 output_contract 在 /app/work/draft.json 写入实际观察、定位信息、完成状态、限制和其他必填值。没有依据的字段采用工单规定的缺失表示并说明影响。区分缺素材、证据矛盾和工具失败，保留已经核实的部分及恢复步骤。
-
-```sh
-python "$S/check_case.py" /input/case.json /app/output --finalize /app/work/draft.json
-python "$S/check_case.py" /input/case.json /app/output
-```
-
-第一条命令只补原 case_id 及有明确规定且文件已存在的必填 path 值，检查通过才替换 result.json。第二条重读落盘结果。修正报告中的字段位置后重试，留意旧结果。检查器覆盖常用字段、嵌套类型、枚举、路径、部分文件头及 Office 包结构。另行核实自定义约定、复杂 Schema、内容语义和交付目录。若无 output_contract，直接按任务说明组织结果并逐项回读。
+第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。

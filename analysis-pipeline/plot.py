@@ -73,8 +73,30 @@ def render(frame, cfg, out, prior_missing=0):
         raise ValueError(f"Missing glyphs in {font}: {''.join(missing[:20])}. Specify a font covering all labels")
     plt.rcParams.update({"font.family": font, "font.size": 9, "pdf.fonttype": 42, "svg.fonttype": "none",
                          "axes.spines.top": False, "axes.spines.right": False})
-    fig, ax = plt.subplots(figsize=(cfg.get("width_mm", 140)/25.4, cfg.get("height_mm", 95)/25.4),
-                           layout="constrained")
+    size=(cfg.get("width_mm", 140)/25.4,cfg.get("height_mm", 95)/25.4)
+    margins=cfg.get("marginal_bins")
+    marginal_rows=[]
+    if margins is not None:
+        if (type(margins) is not int or not 2<=margins<=100 or mode!="scatter" or cfg.get("log_y")
+                or not pd.api.types.is_numeric_dtype(frame[x])):
+            raise ValueError("marginal_bins requires 2–100 bins and a linear numeric scatter plot")
+        fig=plt.figure(figsize=size,layout="constrained")
+        grid=fig.add_gridspec(2,2,width_ratios=(4,1),height_ratios=(1,4),wspace=.03,hspace=.03)
+        ax=fig.add_subplot(grid[1,0])
+        top=fig.add_subplot(grid[0,0],sharex=ax)
+        side=fig.add_subplot(grid[1,1],sharey=ax)
+        key_ax=fig.add_subplot(grid[0,1])
+        key_ax.set_axis_off()
+        top.tick_params(axis="x",bottom=False,labelbottom=False)
+        side.tick_params(axis="y",left=False,labelleft=False)
+        top.set_ylabel("n")
+        side.set_xlabel("n")
+        top.yaxis.get_major_locator().set_params(nbins=3,integer=True)
+        side.xaxis.get_major_locator().set_params(nbins=3,integer=True)
+        x_edges=np.histogram_bin_edges(obs[x].to_numpy(float),bins=margins)
+        y_edges=np.histogram_bin_edges(obs[y].to_numpy(float),bins=margins)
+    else:
+        fig,ax=plt.subplots(figsize=size,layout="constrained")
     ax.set_axisbelow(True)
     ax.grid(axis="y", color="#DADFE3", linewidth=.5)
     log = cfg.get("log_y", False)
@@ -131,14 +153,32 @@ def render(frame, cfg, out, prior_missing=0):
         else:
             ax.scatter(part[x], part[y], s=15, marker=MARKERS[i], c=color, alpha=.72,
                        edgecolors="none", label=name)
+            if margins:
+                for axis,column,edges,where,orientation in (
+                    ("x",x,x_edges,top,"vertical"),("y",y,y_edges,side,"horizontal")):
+                    values,_=np.histogram(part[column].to_numpy(float),bins=edges)
+                    if int(values.sum())!=len(part):
+                        raise ValueError(f"Unreconciled histogram for {name} on {axis}")
+                    where.stairs(values,edges,orientation=orientation,color=color,linewidth=1.3,
+                                 linestyle=["-","--","-.",":",(0,(4,1,1,1)),(0,(2,2,1,2))][i])
+                    for j,n in enumerate(values):
+                        marginal_rows.append(dict(series=name,axis=axis,field=column,low=edges[j],
+                            high=edges[j+1],right_closed=j==len(values)-1,count=int(n)))
     if categorical:
         ax.set_xticks(range(len(levels)), labels=levels)
+    elif group and margins:
+        from matplotlib.lines import Line2D
+        styles=["-","--","-.",":",(0,(4,1,1,1)),(0,(2,2,1,2))]
+        handles=[Line2D([],[],color=PALETTE[i],marker=MARKERS[i],markersize=4,linewidth=1.2,
+                        linestyle=styles[i],label=name) for i,name in enumerate(levels)]
+        key_ax.legend(handles=handles,frameon=False,loc="center",fontsize=8,
+                      handlelength=2.3,handletextpad=.4,borderaxespad=0)
     elif group:
         ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
     ax.set_xlabel(cfg["xlabel"])
     ax.set_ylabel(cfg["ylabel"])
     if cfg.get("title"):
-        ax.set_title(cfg["title"], loc="left", pad=10, fontsize=11)
+        (top if margins else ax).set_title(cfg["title"], loc="left", pad=10, fontsize=11)
     # dataLim includes the ends of error bars, unlike a min/max check of raw points.
     limits={}
     for axis,interval,setter,getter in (("x",ax.dataLim.intervalx,ax.set_xlim,ax.get_xlim),
@@ -175,6 +215,8 @@ def render(frame, cfg, out, prior_missing=0):
         fig.savefig(out / f"figure.{ext}", dpi=cfg.get("dpi", 360), facecolor="white")
     plt.close(fig)
     pd.DataFrame(summaries).to_csv(out / "series.csv", index=False)
+    if margins:
+        pd.DataFrame(marginal_rows).to_csv(out/"marginals.csv",index=False)
     extra=["_paired"] if mode=="paired" else (["_mark_x"] if mode=="distribution" else [])
     obs[required + ["_series"] + extra].to_csv(
         out / "marks.csv", index=True, index_label="source_index")
@@ -205,6 +247,9 @@ def render(frame, cfg, out, prior_missing=0):
         caption += " Vertical axis uses a logarithmic scale."
     if repeats:
         caption+=f" {repeats} observations share coordinates with another point."
+    if margins:
+        caption+=f" Top and right show group counts per bin ({margins} common bins per axis). The last bin includes the upper endpoint."
+        verified["marginal_bins"]=margins
     (out / "caption.txt").write_text(caption, encoding="utf-8")
     return {"n": counts, "omitted": omitted,"connected_indices":connections,"possible_clipping": bool(clipped),
             "axis_limits":limits,"glyphs_checked":True,

@@ -3,6 +3,7 @@ import json
 import math
 import csv
 import hashlib
+import io
 import sys
 from pathlib import Path
 
@@ -34,20 +35,57 @@ def verify(out,cfg=None):
     def read(name):
         with (out/name).open(encoding="utf-8",newline="") as stream:
             return list(csv.DictReader(stream))
-    selected={int(r["_row"]):r for r in read("analysis.csv")}
-    dropped={int(r["_row"]) for r in read("missing-fields.csv")}
-    if (set(selected)&dropped or (set(selected)|dropped)!=set(range(1,audit["raw"]+1))
+    kept_rows,omitted=read("analysis.csv"),read("missing-fields.csv")
+    selected={int(r["_row"]):r for r in kept_rows}
+    dropped={int(r["_row"]) for r in omitted}
+    if (len(kept_rows)!=len(selected) or len(omitted)!=len(dropped)
+            or set(selected)&dropped or (set(selected)|dropped)!=set(range(1,audit["raw"]+1))
             or len(selected)!=audit["included"] or len(dropped)!=audit["excluded"]):
         raise ValueError("Source records missing or counted twice across the saved tables")
     group,value=audit["group"],audit["value"]
+    if cfg is not None:
+        raw,_=read_table(cfg)
+        if (group,value)!=(cfg["group"],cfg["value"]) or len(raw)!=audit["raw"]:
+            raise ValueError("Analysis fields or row count differ from the source")
+        raw.insert(0,"_row",range(1,len(raw)+1))
+        required=[group,value]+([cfg["x"]] if cfg["plot"] not in ("paired","distribution") else [])
+        missing=raw[required].isna()
+        for col in required:
+            missing[col] |= raw[col].astype(str).str.strip().eq("")
+        exclude=missing.any(axis=1)
+        for mask,saved,excluded in [(~exclude,kept_rows,False),(exclude,omitted,True)]:
+            subset=raw.loc[mask]
+            # Preserve pandas' date, null and numeric formatting for this subset.
+            expected=csv.DictReader(io.StringIO(subset.to_csv(index=False),newline=""))
+            if len(saved)!=len(subset):
+                raise ValueError("Selection does not agree with required fields")
+            for row,actual in zip(expected,saved):
+                if excluded:
+                    pos=int(row["_row"])-1
+                    row["_missing_fields"]="|".join(k for k in required if missing.iloc[pos][k])
+                if row!=actual:
+                    raise ValueError(f"Saved values or exclusions differ from source record {row['_row']}")
     marks=read("marks.csv")
     for mark in marks:
         i=int(mark["source_index"])+1
         if i not in selected or (selected[i][group],selected[i][value])!=(mark["_series"],mark[value]):
             raise ValueError(f"Reconcile plotted label and measurement at record {i}")
+        if mark.get(group)!=selected[i][group] or (audit.get("x") and mark.get(audit["x"])!=selected[i][audit["x"]]):
+            raise ValueError(f"Plotted coordinates differ at record {i}")
     if sorted(int(mark["source_index"])+1 for mark in marks)!=sorted(selected):
         raise ValueError("Reconcile plotted records")
     stats=json.loads((out/"statistics.json").read_text(encoding="utf-8"))
+    if {r[group] for r in kept_rows}!=set(stats["summaries"]) or set(stats["summaries"])!=set(audit["groups"]):
+        raise ValueError("Group membership differs")
+    for k,s in stats["summaries"].items():
+        values=[float(r[value]) for r in kept_rows if r[group]==k]
+        if not (len(values)==s["n"]==audit["groups"][k] and math.isclose(
+                math.fsum(values)/len(values),s["mean"],rel_tol=1e-10,abs_tol=1e-12)):
+            raise ValueError(f"Recomputed group count or mean differs for {k}")
+    for panel in audit["export"].get("panels",[]):
+        indices=[str(int(r["_row"])-1) for r in kept_rows if r[group]==panel["series"]]
+        if indices!=panel["source_indices"]:
+            raise ValueError("Incorrect facet membership")
     if audit["export"].get("marginal_bins"):
         for entry in read("marginals.csv"):
             lo,hi=map(float,(entry["low"],entry["high"]))
@@ -74,6 +112,9 @@ def verify(out,cfg=None):
         for field in ("p","p_holm"):
             if row[field]!=(str(comp[field]) if comp.get(field) is not None else ""):
                 raise ValueError(f"Saved {field} differs from statistics")
+        for field,num in zip(("bonferroni_lo","bonferroni_hi"),comp.get("bonferroni_ci",["",""])):
+            if row[field]!=str(num):
+                raise ValueError(f"Saved simultaneous interval differs at {field}")
     result={"records":audit["raw"],"plotted":len(marks),"comparisons":len(comparisons),
             "verified_files":len(audit["sha256"])}
     if cfg is not None:
@@ -84,6 +125,8 @@ def verify(out,cfg=None):
 def run(cfg, out):
     out.mkdir(parents=True, exist_ok=True)
     data, audit = read_table(cfg)
+    if {"_row","_missing_fields","source_index"} & set(data):
+        raise ValueError("Rename fields reserved for record tracking")
     write_json(out / "import.json", audit)
     data.insert(0, "_row", range(1, len(data)+1))
     selection = data.copy()
@@ -98,6 +141,8 @@ def run(cfg, out):
     fields = [cfg["group"], cfg["value"]]
     if cfg["plot"] not in ("distribution","paired"):
         fields.append(cfg["x"])
+    if any(k not in fields for k in cfg.get("complete_on",[])):
+        raise ValueError("Analysis and plot fields must agree. Supply a documented common subset for extra selection fields.")
     pair_population=None
     if cfg.get("design")=="paired":
         pair_population,_=pairing(data,cfg)
@@ -116,6 +161,15 @@ def run(cfg, out):
     stats["population"]["basis"]="analysis.csv after complete-case selection"
     stats["population"]["raw_rows"]=len(data)
     stats["population"]["excluded_records"]=dropped["_row"].tolist()
+    population_shift={}
+    for k,g in data.dropna(subset=[cfg["group"],cfg["value"]]).groupby(cfg["group"],sort=False):
+        if not str(k).strip():
+            continue
+        used=stats["summaries"].get(str(k),{})
+        if len(g)!=used.get("n",0):
+            population_shift[str(k)]=dict(endpoint_n=len(g),included_n=used.get("n",0),
+                endpoint_mean=float(g[cfg["value"]].mean()),included_mean=used.get("mean"))
+    stats["population"]["raw_endpoint_sensitivity"]=population_shift
     stats["population"]["raw_missing_endpoint_by_group"]={str(k):int(v) for k,v in
         data[cfg["value"]].isna().groupby(data[cfg["group"]],dropna=False).sum().items()}
     if pair_population is not None:
@@ -160,6 +214,8 @@ def run(cfg, out):
               "raw": len(data), "excluded": int((~keep).sum()), "included": len(analysis),
               "groups": n, "export": plot}
     checks.update(group=cfg["group"],value=cfg["value"],plan_sha256=plan_digest(cfg))
+    if cfg["plot"] not in ("distribution","paired"):
+        checks["x"]=cfg["x"]
     lines = [f"# {cfg['ylabel']} by {cfg['group']}", "",
              f"Source {audit['source']} ({len(data)} records). Complete on {fields}: {len(analysis)}.",
              "", "| Group | n | Mean | Sample SD | Median |", "|---|---:|---:|---:|---:|"]
@@ -167,7 +223,18 @@ def run(cfg, out):
         sd = "NA" if s["sd"] is None else f"{s['sd']:.5g}"
         safe = label.replace("|",r"\|").replace("\n"," ")
         lines.append(f"| {safe} | {s['n']} | {s['mean']:.5g} | {sd} | {s['quartiles'][1]:.5g} |")
+    if population_shift:
+        lines+=["","### Selection due to additional plot fields","",
+                "Descriptive check only. Inferential results use the included rows above."]
+        for k,diff in population_shift.items():
+            current="unavailable" if not diff["included_n"] else f"{diff['included_mean']:.5g}"
+            lines.append(f"- {k} with outcome data n={diff['endpoint_n']}, mean {diff['endpoint_mean']:.5g}. "
+                         f"With all plot fields n={diff['included_n']}, mean {current}.")
     lines += ["", "![Measurements](figure.png)", (out / "caption.txt").read_text(encoding="utf-8")]
+    if plot.get("panels"):
+        lines += ["","![Groups on shared axes](facets.png)"]
+        for name in ("facets.png","facets.pdf","facets.svg"):
+            digests[name]=hashlib.sha256((out/name).read_bytes()).hexdigest()
     if pair_population is not None:
         lines += ["", f"{p['raw_ids_with_condition']} IDs with a condition, "
                      f"{p['raw_missing_all_endpoints']} with no endpoint, "
@@ -198,6 +265,10 @@ def run(cfg, out):
             continue
         lines.append(f"{label} = {r['mean_difference']:.5g} {stats.get('unit') or ''}, "
                      f"CI [{lo:.5g}, {hi:.5g}], p = {r['p']:.5g}, Holm p = {r['p_holm']:.5g}.")
+        if "bonferroni_ci" in r:
+            low,high=r["bonferroni_ci"]
+            lines.append(f"  Bonferroni simultaneous {stats['confidence']:.1%} CI [{low:.5g}, {high:.5g}] "
+                         f"across {stats['interval_family']['planned']} planned mean contrasts.")
         if "leave_one_out" in r:
             low,high=r["leave_one_out"]["range"]
             lines.append(f"  Descriptive range after omitting one {r['leave_one_out']['unit']} at a time "

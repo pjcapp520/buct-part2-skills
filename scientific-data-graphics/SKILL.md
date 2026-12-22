@@ -26,7 +26,11 @@ description: 将科研表格或 SQLite 查询变为可复算的分布图、散�
 - 组间分布用 distribution 展示原始点与中位数、四分位距。独立样本均值可选 summary=mean_ci。重复测量两条件用 paired 加 design=paired、pair_id。趋势用 trend，核对时间间隔和缺测断点。超出支持范围时按相同证据规则另写绘图步骤。
 - 以目标栏宽实际查看 figure.png 及矢量稿。检查图例、刻度、遮挡、单位、字号和灰度区分度。按 marks.csv 回查两端极值和重叠点，对照 series.csv 与 plot-audit.json 验证样本量和区间。把 caption.txt 改成适合读者的独立图注，注明来源、组序、误差含义和省略项。
 
-打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
+## 重叠数据另做共用刻度的分面图
+
+当多个组在相同坐标上遮挡时，先保留合图，再在数值型线性散点配置中设置 "facet_by_group":true。程序另存 facets.pdf、facets.svg 和 facets.png。查看 plot-audit.json 的 checks.panels 和每组 source_indices，核对组名、点数及坐标轴上下界。未要求的附图可留在工作目录。
+
+更多参数和复核方法见 [REFERENCE.md](REFERENCE.md) 的首节。
 
 ## 交付前复核
 

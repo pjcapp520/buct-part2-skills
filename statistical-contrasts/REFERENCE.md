@@ -1,3 +1,13 @@
+## 区分单项区间与整组比较的结论
+
+在原分析配置中按问题设置有序对。例如 A、B 都和同一个对照 C 比较时，可用 "contrasts":[["A","C"],["B","C"]],"confidence":0.95。差值采用每对第一组减第二组。配对设计的 n 采用该对的完整配对数。缺失原因和无效项要保留。
+
+用 estimates.json 中的 interval_family.planned 读取预定比较总数 m。对可估的均值差，每端留出 (1−confidence)/(2m) 的尾概率，按该比较的自由度查 t 分位数，乘以 se 得半宽。逐项区间见 pointwise_ci，同时区间见 bonferroni_ci。CSV 中两套上下界分别为 lo/hi 和 bonferroni_lo/bonferroni_hi。不要删除不可估的比较后缩小 m。
+
+direction 仅描述点估计，family_direction 的 undetermined 表示同时区间触及或跨过零。Holm 使用逐步检验，结论可以和 Bonferroni 区间不同。秩效应使用单项重采样区间，不做 t 区间转换。
+
+先按计划选择数据口径。complete_on 仅供独立或描述分析使用。population.additional_exclusions 列出额外排除的索引，endpoint_sensitivity 对比各组仅需结局与需全部指定字段时的样本数和均值。避免按结果临时改动纳入规则。
+
 # 参数、示例与特殊情况
 
 ## 从效应和不确定性写出结论

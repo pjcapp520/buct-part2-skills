@@ -37,7 +37,11 @@ description: 将论文、图表与指定母版组织成有页级来源、讲稿�
 
 已有相同版本的真实 PDF 时用 --pdf 指定导出件。检查 presentation.pptx 中的原生标题、表格、图表工作簿和讲稿，保存真实导出的 presentation.pdf 与逐页 PNG。在本地打开 slide-review.html，它与各页 PNG 放在同一目录，按页并列展示实际画面、主张、时间、备注、限制和证据状态。manual_review 与 visual_review_required 需再看原件。核对 content-map.json、evidence.json、speaker-notes.md 和 render-checks.json。遇到溢出、漏字、图片裁切或来源缺失时重建对应页再导出。若缺少渲染器，保留可编辑成品，明确缺项。
 
-打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
+## 逐页核对引文里的数值与上下文
+
+每个关键数字都应带上比较对象、单位、正负号、统计口径和原文范围。引用时优先选能唯一定位的短句。仅写数值容易命中同页另一个实验。对扫描件、公式和复合图直接查看原始页面，保留图号、子图标记与框选范围。需要视觉判断的内容继续标为待复核。
+
+更多参数和复核方法见 [REFERENCE.md](REFERENCE.md) 的首节。
 
 ## 交付前复核
 

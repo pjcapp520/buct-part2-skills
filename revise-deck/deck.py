@@ -89,6 +89,43 @@ def rectangle(box, deck):
 
 def fill_text(shape, item):
     frame = shape.text_frame
+    if "before" in item and item["before"]!=frame.text:
+        raise ValueError("Stale original text. Inspect the current object before editing.")
+    if "edits" in item:
+        if (not item["edits"] or "replace_run" in item or "before" not in item
+                or "text" not in item or any(k in item for k in ("font","pt"))):
+            raise ValueError("Run edits need complete before and final text, without restyling")
+        jobs={}
+        for spec in item["edits"]:
+            p=spec["paragraph"]
+            if type(p)!=int or not 0<=p<len(frame.paragraphs):
+                raise ValueError("Check zero-based paragraph index")
+            para=frame.paragraphs[p]
+            original=para.text
+            old,new=spec["old"],spec["new"]
+            if (not old or any(ch in old+new for ch in "\r\n\v") or
+                    original.find(old)<0 or original.find(old)!=original.rfind(old) or
+                    "".join(r.text for r in para.runs)!=original):
+                raise ValueError("Use a unique literal in one plain paragraph without fields or soft breaks")
+            start=original.index(old)
+            jobs.setdefault(p,[]).append((start,start+len(old),new))
+        for p,ranges in jobs.items():
+            para=frame.paragraphs[p]
+            boundary=len(para.text)
+            for start,end,new in sorted(ranges,reverse=True):
+                if end>boundary:
+                    raise ValueError("Overlapping replacements in one paragraph")
+                boundary=start
+                offset=0
+                for run in para.runs:
+                    text=run.text
+                    stop=offset+len(text)
+                    if stop>start and offset<end and text:
+                        run.text=text[:max(start-offset,0)]+(new if offset<=start else "")+text[max(end-offset,0):]
+                    offset=stop
+        if frame.text!=item["text"]:
+            raise ValueError("Paragraph edits differ from expected final text")
+        return
     lines = item["text"].split("\n")
     if item.get("replace_run"):
         before, after = item["replace_run"]
@@ -197,7 +234,7 @@ def add_object(slide, deck, item, source, root):
             cell = shape.table.cell(item["row"],item["col"])
             if cell.is_spanned or ("before" in item and item["before"]!=cell.text):
                 raise ValueError("Check the original table cell and merge status")
-            if "replace_run" in item:
+            if "replace_run" in item or "edits" in item:
                 fill_text(cell,item)
             else:
                 cell.text=item["text"]

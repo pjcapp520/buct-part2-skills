@@ -1,3 +1,13 @@
+## 从原始数据复核最终报告
+
+只运行 --verify run 可检查已有产物的摘要及文件间一致性。源文件可访问时务必再运行带计划的命令，检查请求使用的查询、输入文件和处理后每个字段。数据库查询请使用稳定的 ORDER BY 并保留只读快照。检查 verification.json 中的 checked_plan_and_inputs。
+
+散点组间遮挡时可选 "facet_by_group":true，为 2 至 6 组线性数值散点生成同轴分面附件。核对 audit.json 的 export.panels 和 marks.csv。源索引从 0 开始，analysis.csv 与 missing-fields.csv 的 _row 从 1 开始。原数据不要占用 _row、_missing_fields、source_index。
+
+对计划内的多项均值差，报告另列 Bonferroni 同时区间。Holm 用于 p 值。组均值按实际观测汇总，配对差值仅用成对数据。不能把可用样本数直接用作有效配对数。交付时同步提供实际使用的查询、运行计划、依赖版本、输入标识和重跑命令。
+
+统计文件的 population.raw_endpoint_sensitivity 单列样本口径发生变化的组。这部分只做描述。若工单要求保留所有结局记录，应分开运行统计与绘图，标出两种口径，不因附加图表改变主要分析。
+
 # 参数、示例与特殊情况
 
 ## 独立复核交付物

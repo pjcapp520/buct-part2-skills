@@ -16,6 +16,62 @@ PALETTE = ["#0072B2", "#D55E00", "#008462", "#894799", "#9A6700", "#333333"]
 MARKERS = ["o", "^", "s", "D", "v", "X"]
 
 
+def draw_panels(obs,levels,cfg,limits,out):
+    """Separate overlapping groups without silently rescaling the axes."""
+    x,y=cfg["x"],cfg["value"]
+    ncol=2 if len(levels) in (2,4) else 3
+    nrow=(len(levels)+ncol-1)//ncol
+    f,axes=plt.subplots(nrow,ncol,figsize=(ncol*2.85+.35,nrow*2.45+.35),
+                        layout="constrained",squeeze=False)
+    panels=[]
+    titles=[]
+    try:
+        f.supxlabel(cfg["xlabel"],fontsize=10)
+        f.supylabel(cfg["ylabel"],fontsize=10)
+        for i,axis in enumerate(axes.flat):
+            if i>=len(levels):
+                axis.set_axis_off()
+                continue
+            name=levels[i]
+            part=obs.loc[obs["_series"]==name]
+            pts=axis.scatter(part[x],part[y],s=22,marker=MARKERS[i],c=PALETTE[i],alpha=.76,
+                             edgecolors="none")
+            if not np.array_equal(pts.get_offsets(),part[[x,y]].to_numpy(float)):
+                raise ValueError(f"Scatter observations differ in panel {name}")
+            title=f"({chr(97+i)})  {name}   (n={len(part)})"
+            titles.append(axis.set_title(title,loc="left",fontsize=9.5,pad=8,color="#202F3C",fontweight="bold"))
+            axis.set(xlim=limits["x"]["displayed"],ylim=limits["y"]["displayed"])
+            axis.set_axisbelow(True)
+            axis.grid(axis="y",color="#DADFE3",linewidth=.5)
+            axis.tick_params(labelsize=8)
+            axis.locator_params(axis="both",nbins=5)
+            panels.append(dict(series=name,panel=chr(97+i),n=len(part),
+                               source_indices=list(map(str,part.index))))
+        f.canvas.draw()
+        renderer=f.canvas.get_renderer()
+        for ax,record,label in zip(axes.flat,panels,titles):
+            for key,bounds in (("x",ax.get_xlim()),("y",ax.get_ylim())):
+                if list(bounds)!=limits[key]["displayed"]:
+                    raise ValueError("Shared axis limits changed")
+                record[key+"lim"]=list(map(float,bounds))
+            for ticks in (ax.get_xticklabels(),ax.get_yticklabels()):
+                boxes=[t.get_window_extent(renderer) for t in ticks if t.get_visible() and t.get_text()]
+                if any(a.overlaps(b) for a,b in zip(boxes,boxes[1:])):
+                    raise ValueError("Panel ticks overlap. Rescale the input and document its new units.")
+            if label.get_window_extent(renderer).width>ax.get_window_extent(renderer).width:
+                raise ValueError("Panel name too long. Supply a documented shorter series name.")
+        bbox=f.get_tightbbox(renderer)
+        if (bbox.xmin<0 or bbox.ymin<0 or bbox.xmax>f.get_figwidth() or bbox.ymax>f.get_figheight()):
+            raise ValueError("Panel labels outside canvas. Shorten labels or split the comparison.")
+        for ext in ("pdf","png","svg"):
+            f.savefig(out/f"facets.{ext}",facecolor="white",dpi=cfg.get("dpi",360))
+        with Image.open(out/"facets.png") as image:
+            image.verify()
+        return panels
+    finally:
+        plt.close(f)
+
+
 def render(frame, cfg, out, prior_missing=0):
     group, x, y = cfg.get("group"), cfg.get("x"), cfg["value"]
     mode = cfg["plot"]
@@ -38,6 +94,10 @@ def render(frame, cfg, out, prior_missing=0):
     if not 1 <= len(levels) <= 6 or len(set(levels)) != len(levels) or set(obs["_series"]) != set(levels):
         raise ValueError("Use 1–6 explicit series per panel, with a complete unique order")
     connections=[]
+    facets=cfg.get("facet_by_group",False)
+    if facets and (mode!="scatter" or not group or len(levels)<2 or cfg.get("log_y")
+                   or not pd.api.types.is_numeric_dtype(frame[x])):
+        raise ValueError("Use facets for a linear numeric scatter comparison of 2–6 groups")
     if mode=="paired":
         if len(levels)!=2 or cfg.get("design")!="paired" or not group or not cfg.get("pair_id"):
             raise ValueError("Use two conditions, paired design and a pair_id column")
@@ -250,6 +310,9 @@ def render(frame, cfg, out, prior_missing=0):
     if margins:
         caption+=f" Top and right show group counts per bin ({margins} common bins per axis). The last bin includes the upper endpoint."
         verified["marginal_bins"]=margins
+    if facets:
+        verified["panels"]=draw_panels(obs,levels,cfg,limits,out)
+        caption+=" The companion panels separate groups on identical axes using the same observations."
     (out / "caption.txt").write_text(caption, encoding="utf-8")
     return {"n": counts, "omitted": omitted,"connected_indices":connections,"possible_clipping": bool(clipped),
             "axis_limits":limits,"glyphs_checked":True,

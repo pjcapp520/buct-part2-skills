@@ -15,6 +15,7 @@ try:
 except ImportError:
     import fitz as pdf
 from deck import digest, inventory, save_json
+from paper import literal_hits
 
 
 def compact(s):
@@ -103,6 +104,43 @@ def handout(folder,mapping,report):
     (folder/"slide-review.html").write_text("\n".join(body)+"</html>",encoding="utf-8")
 
 
+def slot_review(page,objects,rules):
+    """Measure rendered placeholder typography, including inherited or auto-fitted sizes."""
+    measured=[]
+    for rule in rules:
+        slot=rule["slot"]
+        if set(rule)-{"slot","min_pt","max_pt","fonts","colors","max_lines"} or type(slot)!=int:
+            raise ValueError("Check slot_typography constraints")
+        targets=[s for s in objects if s.get("idx")==slot and s.get("box") and s.get("text","").strip()]
+        if len(targets)!=1:
+            raise ValueError(f"Page {page.number+1} needs one populated text placeholder {slot}")
+        shape=targets[0]
+        x,y,w,h=shape["box"]
+        clip=pdf.Rect(x*page.rect.width-3,y*page.rect.height-3,
+                      (x+w)*page.rect.width+3,(y+h)*page.rect.height+3)
+        lines=[line for b in page.get_text("dict",clip=clip,flags=0)["blocks"] for line in b.get("lines",[])
+               if any(s["text"].strip() for s in line["spans"])]
+        runs=[s for line in lines for s in line["spans"] if s["text"].strip()]
+        fonts=sorted({s["font"].split("+")[-1] for s in runs})
+        sizes=sorted({round(s["size"],2) for s in runs})
+        colors=sorted({f"#{s['color']:06X}" for s in runs})
+        normalized=lambda t:"".join(unicodedata.normalize("NFC",t).split())
+        issues=[]
+        if not runs or normalized("".join(s["text"] for s in runs))!=normalized(shape["text"]):
+            issues.append("missing, clipped or additional text")
+        if any(sz<rule.get("min_pt",0) or sz>rule.get("max_pt",10000) for sz in sizes):
+            issues.append("font size")
+        if "fonts" in rule and set(fonts)-set(rule["fonts"]):
+            issues.append("font substitution")
+        if "colors" in rule and set(colors)-{v.upper() for v in rule["colors"]}:
+            issues.append("text color")
+        if len(lines)>rule.get("max_lines",len(lines)):
+            issues.append("line count")
+        measured.append(dict(slot=slot,id=shape["id"],fonts=fonts,sizes_pt=sizes,
+                             colors=colors,lines=len(lines),issues=issues))
+    return measured
+
+
 def review(folder, external=None, original=None):
     deck = folder / "presentation.pptx"
     objects = inventory(deck)
@@ -152,11 +190,13 @@ def review(folder, external=None, original=None):
             if title and title not in normalized and misplaced:
                 raise ValueError(f"Check PDF page order at page {i+1}. Possible source slides {misplaced}")
             # NFC preserves case, sub/superscripts and units. Ignore only layout whitespace.
-            literal=lambda s: "".join(unicodedata.normalize("NFC",s).split())
             plan=mapping["pages"][i] if mapping else {}
-            printed=literal(body)
-            missing=[s for s in plan.get("must_show",[]) if literal(s) not in printed]
-            stale=[s for s in plan.get("must_not_show",[]) if literal(s) in printed]
+            missing=[s for s in plan.get("must_show",[]) if not literal_hits(body,s)]
+            stale=[s for s in plan.get("must_not_show",[]) if literal_hits(body,s)]
+            slots=slot_review(page,objects["slides"][i]["objects"],plan.get("slot_typography",[]))
+            for measurement in slots:
+                if measurement["issues"]:
+                    failures.append({"page":i+1,"slot_typography":measurement})
             if missing or stale:
                 failures.append({"page":i+1,"missing":missing,"stale":stale})
             spans = [s for block in page.get_text("dict",flags=0)["blocks"]
@@ -188,7 +228,7 @@ def review(folder, external=None, original=None):
                 "title_matches_pdf":title in normalized if title else None,
                 "preview_sha256":digest(preview.read_bytes()),"verify_table_cells":missing_cells,
                 "review_overlaps":list(overlaps(objects["slides"][i]["objects"])),
-                "small_text_under_12pt":tiny,"text_outside_page":bounds,
+                "small_text_under_12pt":tiny,"text_outside_page":bounds,"slot_typography":slots,
                 "has_notes":bool(objects["slides"][i]["notes"].strip()),
                 "font_names": sorted({f[3] for f in page.get_fonts()}),
                 "verify_text_ids": absent, "off_slide_ids": outside,
@@ -202,7 +242,7 @@ def review(folder, external=None, original=None):
         if changed:
             raise ValueError(f"Review pixels outside edited shapes on pages {changed}. See visual-changes.json")
     if failures:
-        raise ValueError(f"Review required or outdated PDF wording: {failures}")
+        raise ValueError(f"Review required or outdated PDF wording or typography: {failures}")
     print("Actual PDF pages rendered:", len(report["pages"]))
 
 

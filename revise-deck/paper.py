@@ -1,6 +1,7 @@
 """Index PDF text blocks on physical pages. Check literal locators independently of claims."""
 import hashlib
 import json
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -31,6 +32,34 @@ def index_pdf(path):
     return {"file":path.name,"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"pages":pages}
 
 
+def literal_hits(text,quote):
+    """Match through layout spaces but never silently shorten a signed quantity."""
+    raw=unicodedata.normalize("NFC",text)
+    target=compact(quote)
+    if not target:
+        return []
+    positions=[i for i,c in enumerate(raw) if not c.isspace()]
+    flat=compact(raw)
+    found=[]
+    i=flat.find(target)
+    while i>=0:
+        j=i+len(target)
+        lo,hi=positions[i],positions[j-1]+1
+        left,right=raw[:lo].rstrip(),raw[hi:].lstrip()
+        partial=(target[0].isnumeric() and
+                 (raw[:lo][-1:].isnumeric() or re.search(r"[−+\-±<>≤≥≈]$",left)
+                  or re.search(r"(?:\d,|[.])$",raw[:lo])))
+        partial=partial or (target[-1].isnumeric() and
+                 (raw[hi:hi+1].isnumeric() or re.match(r"(?:[.,]\d|[Ee][−+\-]?\d|[%‰]|×10)",right)))
+        # Do not join two adjacent measurements into a new multi-digit number.
+        if not partial:
+            splits=lambda s:[len(compact(s[:m.start()])) for m in re.finditer(r"(?<=\d)\s+(?=\d)",s)]
+            if splits(raw[lo:hi])==splits(quote):
+                found.append([lo,hi])
+        i=flat.find(target,i+1)
+    return found
+
+
 def locate(ref, papers):
     if not isinstance(ref,dict) or "paper" not in ref:
         return {"status":"manual_review","source":ref}
@@ -45,12 +74,13 @@ def locate(ref, papers):
     source = {"source":ref,"file":paper["file"],"sha256":paper["sha256"],"page_label":entry["label"]}
     if not ref.get("quote"):
         return {**source,"status":"visual_review_required"}
-    quote = compact(ref["quote"])
-    hits = [b for b in entry["blocks"] if ("block" not in ref or ref["block"]==b["block"])
-            and quote and quote in compact(b["text"])]
+    hits = [(b,interval) for b in entry["blocks"] if ("block" not in ref or ref["block"]==b["block"])
+            for interval in literal_hits(b["text"],ref["quote"])]
     if len(hits)!=1:
-        raise ValueError(f"Expected one matching block at {key} p.{page}, found {len(hits)}. Recheck the PDF.")
-    return {**source,"status":"literal_match","block":hits[0]["block"],"bbox_pt":hits[0]["bbox_pt"]}
+        raise ValueError(f"Expected one matching block and one occurrence at {key} p.{page}, found {len(hits)}. Recheck the PDF.")
+    b,interval=hits[0]
+    return {**source,"status":"literal_match","block":b["block"],"bbox_pt":b["bbox_pt"],
+            "nfc_char_range":interval}
 
 
 def crop_figure(path, meta, ref):

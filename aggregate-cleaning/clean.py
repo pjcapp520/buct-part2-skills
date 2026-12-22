@@ -79,12 +79,88 @@ def measure(raw, unit, rule):
         return "", "unparsed"
 
 
+def adjudicate(cfg,report,rows,out):
+    """Apply only explicit, source-bound housekeeping decisions. Keep the audit tables intact."""
+    rule=cfg["resolution"]
+    if not isinstance(rule,dict) or rule.get("source_sha256")!=report["source_sha256"]:
+        raise ValueError("Resolution needs the exact reviewed source_sha256 from qc.json")
+    if set(rule)-{"source_sha256","repeat_basis","decisions","correct"}:
+        raise ValueError("Check resolution options")
+    def basis(item):
+        if not isinstance(item,str) or not item.strip():
+            raise ValueError("Document the decision basis")
+        return item.strip()
+    by_set={tuple(g["records"]):g for g in report["duplicate_details"]}
+    dropped,chosen,corrections={},set(),{}
+    for item in rule.get("decisions",[]):
+        ids=tuple(sorted(item["records"]))
+        if (not all(type(i)==int for i in ids) or ids not in by_set or ids in chosen
+                or type(item["keep"])!=int or item["keep"] not in ids):
+            raise ValueError("Choose one original record for an entire duplicate group, exactly once")
+        if "different_metrics" in by_set[ids]["numeric_agreement"].values():
+            raise ValueError("Distinct measures require a more specific key")
+        chosen.add(ids)
+        for i in ids:
+            if i!=item["keep"]:
+                dropped[i]=(item["keep"],basis(item["basis"]))
+    if "repeat_basis" in rule:
+        reason=basis(rule["repeat_basis"])
+        for ids,entry in by_set.items():
+            if entry["type"]=="exact_repeat" and ids not in chosen:
+                chosen.add(ids)
+                for i in ids[1:]:
+                    dropped[i]=(ids[0],reason)
+    for fix in rule.get("correct",[]):
+        i,col=fix["record"],fix["field"]
+        if (type(i)!=int or i in dropped or not 1<=i<=len(rows) or col not in cfg["fields"]
+                or (i,col) in corrections or rows[i-1][col]!=fix["before"]):
+            raise ValueError("Check correction record, original literal, retained row and field")
+        row=rows[i-1]
+        spec=cfg["fields"][col]
+        if "metrics" in spec:
+            code=text(row[spec["metric_column"]])
+            if code not in spec["metrics"]:
+                raise ValueError("Unknown metric. First supply an approved conversion rule.")
+            spec=spec["metrics"][code]
+        val,flag=measure(str(fix["value"]),text(fix["unit"]),spec)
+        if flag not in ("converted","valid") or not val or row[col+"__qc"]=="censored":
+            raise ValueError("Correction must be a verified numeric observation in a compatible unit. Review censored data separately.")
+        corrections[i,col]=(val,basis(fix["basis"]))
+    resolved=[dict(r) for i,r in enumerate(rows,1) if i not in dropped]
+    ledger=[]
+    for i,(keep,why) in sorted(dropped.items()):
+        ledger.append({"record":i,"action":"excluded_duplicate","retained":keep,
+                       "field":"","raw":"","target_value":"","basis":why})
+    for row in resolved:
+        n=int(row["_source_record"])
+        for col in cfg["fields"]:
+            if (n,col) in corrections:
+                value,why=corrections[n,col]
+                row[col+"__value"]=value
+                row[col+"__qc"]="source_correction"
+                ledger.append({"record":n,"action":"corrected","retained":n,"field":col,
+                               "raw":row[col],"target_value":value,"basis":why})
+    for name,records,headers in (("resolved.csv",resolved,list(rows[0])),
+            ("decisions.csv",ledger,["record","action","retained","field","raw","target_value","basis"])):
+        with (out/name).open("w",encoding="utf-8",newline="") as stream:
+            writer=csv.DictWriter(stream,fieldnames=headers)
+            writer.writeheader()
+            writer.writerows(records)
+        with (out/name).open(encoding="utf-8",newline="") as stream:
+            if list(csv.DictReader(stream))!=[{k:str(v) for k,v in r.items()} for r in records]:
+                raise ValueError("Resolution round-trip mismatch")
+        report["table_sha256"][name]=hashlib.sha256((out/name).read_bytes()).hexdigest()
+    report["resolution"]={"retained":len(resolved),"excluded":len(dropped),"corrected_cells":len(corrections),
+        "uncertain_groups":[list(ids) for ids in by_set if ids not in chosen],
+        "basis":"resolved.csv is a separate view. Original QC and summaries are pre-resolution."}
+
+
 def run(source, rules, out):
     cfg = json.loads(rules.read_text(encoding="utf-8-sig"))
     if not cfg.get("fields"):
         raise ValueError("Select fields explicitly")
     if any((out/n).resolve() in (source.resolve(),rules.resolve())
-           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv","by_group.csv"]):
+           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv","by_group.csv","resolved.csv","decisions.csv"]):
         raise ValueError("Use an output directory separate from the inputs")
     for spec in cfg["fields"].values():
         ruleset = spec["metrics"].values() if "metrics" in spec else [spec]
@@ -320,6 +396,8 @@ def run(source, rules, out):
                        for n in ("cells.csv","cleaned.csv","quality.csv","exceptions.csv")}
     if "summarize_by" in cfg:
         report["table_sha256"]["by_group.csv"]=hashlib.sha256((out/"by_group.csv").read_bytes()).hexdigest()
+    if "resolution" in cfg:
+        adjudicate(cfg,report,saved,out)
     (out / "qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("records", len(rows), "cells", len(observed), "duplicate groups", len(duplicates))
 

@@ -1,3 +1,19 @@
+## 有依据时生成独立的裁定表
+
+第一次输出中的 _source_record 从 1 开始，不计表头。复制规则后，在顶层按需加下列对象。把摘要、行号和出处换成核对后的值。无授权的操作连同对应键一起省略。
+
+    "resolution": {
+      "source_sha256": "从本次 qc.json 原样复制",
+      "decisions": [{"records":[5,6],"keep":6,"basis":"核准的修订记录指向第六行"}],
+      "correct": [{"record":3,"field":"m","before":"ND","value":"250","unit":"mg","basis":"原表第三行的勘误单"}]
+    }
+
+    python "$S/clean.py" raw.csv approved.json reviewed
+
+仅在全部完全相同行都确认为重复导入时才可另加 repeat_basis 并写入依据。每组默认留最先出现的记录，显式 decisions 优先。技术重复可能含独立信息，不能自动删。取舍必须覆盖完整重复组，不能跨指标。更正要求原字面一致、单位可换算，拒绝替换删失值。更正值写入字段的 __value，__qc 改为 source_correction，源字段不变。人工核实依据本身的可信度。
+
+核对 retained + excluded 等于原始记录数。uncertain_groups 未清空时应注明未解决的组及对后续分析的影响。cleaned.csv、cells.csv、quality.csv 和 by_group.csv 均为裁定前证据。
+
 # 参数、示例与特殊情况
 
 ## 判定重复记录前先确认指标相同

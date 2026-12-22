@@ -27,7 +27,11 @@ description: 依据已有图稿、指定素材与样式参考，统一科研系�
 2. 群组内部可能有局部字体或颜色覆盖。对普通 SVG 文字组可设角色 "style":{"fill":"#304461","font-size":"15"} 并加 "verify_descendants":["fill","font-size"]。脚本逐个读取成员的展示属性和内联样式，指出覆盖位置。在单独副本中先处理 CSS 和外部引用。多色图标内部应保留的局部样式无需强制统一。
 3. 查看 asset-map.json 的绑定、数量、核准术语及 verified_inheritance。逐图对比 PNG 与原图，重点看文字裁切、线宽、箭头连接点和颜色采样。交付实际可编辑 SVG、所需预览、素材对应表、style.json 和工单指定的其他文件。
 
-打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
+## 处理样式表覆盖与局部例外
+
+若源 SVG 用内部 CSS 定义配色，先用下面的命令替代 inspect。程序在副本展开简单规则，并按原图与副本渲染的每个 RGBA 通道核对。确认 inventory.json 中 equal_rgba 为真后，使用 work.svg 作为计划输入。若有复杂选择器或像素差异，保留源文件并在矢量编辑器内核对。
+
+更多参数和复核方法见 [REFERENCE.md](REFERENCE.md) 的首节。
 
 ## 交付前复核
 

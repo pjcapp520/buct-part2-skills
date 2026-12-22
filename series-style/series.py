@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import re
+import tempfile
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -40,12 +41,61 @@ def read_svg(file):
     return tree
 
 
-def inspect_svg(source,workcopy,inventory):
+def local_styles(root):
+    """Expand simple static selectors in cascade order, leaving inheritance in place."""
+    allowed=STYLE|{"opacity","fill-opacity","stroke-opacity","stroke-dasharray","text-anchor","color"}
+    def declarations(text):
+        items={}
+        for item in text.split(";"):
+            if not item.strip():
+                continue
+            prop,sep,val=item.partition(":")
+            prop,val=prop.strip(),val.strip()
+            if (not sep or prop not in allowed or not val or any(c in val for c in "!@{}\\")
+                    or "var(" in val.lower() or "url(" in val.lower()):
+                raise ValueError("Unsupported CSS property or value. Resolve it in the source editor first.")
+            items[prop]=val
+        return items
+    parents={child:parent for parent in root.iter() for child in parent}
+    rules=[]
+    for sheet in list(root.iter(SVG+"style")):
+        css=re.sub(r"/\*.*?\*/","",sheet.text or "",flags=re.S).strip()
+        if sheet.get("media") or sheet.get("type","text/css")!="text/css" or list(sheet):
+            raise ValueError("Only unconditional static stylesheets are supported")
+        while css:
+            match=re.match(r"([^{}]+)\{([^{}]*)\}",css)
+            if not match:
+                raise ValueError("Malformed CSS or at-rule")
+            style=declarations(match[2])
+            for raw in match[1].split(","):
+                selector=raw.strip()
+                if not re.fullmatch(r"(?:[.#])?[A-Za-z_][A-Za-z0-9_-]*",selector):
+                    raise ValueError("Use simple tag, .class or #id selectors")
+                specificity={"#":3,".":2}.get(selector[0],1)
+                rules.append((specificity,selector,style))
+            css=css[match.end():].strip()
+        parents[sheet].remove(sheet)
+    ordered=sorted(rules,key=lambda rule:rule[0])
+    for e in root.iter():
+        selectors={e.tag.split("}")[-1],"#"+e.get("id","")}
+        selectors.update("."+s for s in e.get("class","").split())
+        result={}
+        for _,sel,decl in ordered:
+            if sel in selectors:
+                result.update(decl)
+        result.update(declarations(e.attrib.pop("style","")))
+        for key,value in result.items():
+            e.set(key,value)
+    return len(rules)
+
+
+def inspect_svg(source,workcopy,inventory,inline=False):
     """Name selectable parts on an editable copy, without guessing their scientific roles."""
     if len({source.resolve(),workcopy.resolve(),inventory.resolve()})!=3:
         raise ValueError("Choose separate source, working SVG and inventory paths")
     tree=read_svg(source)
     root=tree.getroot()
+    resolved=local_styles(root) if inline else None
     taken={e.get("id") for e in root.iter() if e.get("id")}
     parts=[]
     tags={"g","rect","circle","ellipse","image","line","polyline","polygon","path","use","text","tspan"}
@@ -74,8 +124,23 @@ def inspect_svg(source,workcopy,inventory):
         raise FileExistsError("Keep reviewed files. Use new inspection output paths")
     workcopy.parent.mkdir(exist_ok=True,parents=True)
     inventory.parent.mkdir(exist_ok=True,parents=True)
+    check={}
+    if inline:
+        from PIL import Image,ImageChops
+        with tempfile.TemporaryDirectory() as d:
+            temp=Path(d)
+            copyfile=temp/"expanded.svg"
+            tree.write(copyfile,encoding="utf-8",xml_declaration=True)
+            engine=preview(source,temp/"a.png")
+            if engine=="MuPDF" or preview(copyfile,temp/"b.png")!=engine:
+                raise ValueError("Use resvg-py or CairoSVG for CSS comparison")
+            with Image.open(temp/"a.png") as a,Image.open(temp/"b.png") as b:
+                if (a.size!=b.size or any(ch.getbbox() for ch in
+                        ImageChops.difference(a.convert("RGBA"),b.convert("RGBA")).split())):
+                    raise ValueError("CSS expansion changed rendered pixels. Check unsupported styling.")
+                check={"expanded_selectors":resolved,"engine":engine,"equal_rgba":True,"pixels":list(a.size)}
     tree.write(workcopy,encoding="utf-8",xml_declaration=True)
-    inventory.write_text(json.dumps({"source":source.name,"original_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
+    inventory.write_text(json.dumps({**check,"source":source.name,"original_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
         "viewBox":root.get("viewBox"),"working_svg":workcopy.name,"parts":parts},
         ensure_ascii=False,indent=2),encoding="utf-8")
     print("Inventory",len(parts),"items. Check inherited styles and group transforms before binding.")
@@ -447,7 +512,7 @@ def build(plan, out):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2]==["inspect"]:
-        inspect_svg(*map(Path,sys.argv[2:]))
+    if sys.argv[1:2] in (["inspect"],["inline"]):
+        inspect_svg(*map(Path,sys.argv[2:]),inline=sys.argv[1]=="inline")
     else:
         build(*map(Path,sys.argv[1:]))

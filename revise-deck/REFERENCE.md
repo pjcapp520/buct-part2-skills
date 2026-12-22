@@ -1,3 +1,15 @@
+## 保留段落格式的多处修订
+
+下面的示意对象将两段里的两个词分别改动。paragraph 从 0 开始，id 取原稿盘点结果，before 与 text 包括整个对象的换行。
+
+    {"id":4,"before":"Panel A\nBatch A","text":"Panel B\nBatch C",
+     "edits":[{"paragraph":0,"old":"Panel A","new":"Panel B"},
+              {"paragraph":1,"old":"Batch A","new":"Batch C"}]}
+
+同一段内多次替换按原始位置从右向左执行。跨文字片段时新词沿用起点的格式，未涉及的片段保持原样。只改表格时用 kind 为 cell 的对象并填写从零开始的 row 和 col。字段、软换行、存在歧义的重复文字或范围交叠时需拆分处理。公式、链接及混合上下标要核验语义和格式。
+
+用同一渲染器分别导出原稿和改稿，再执行 python "$S/render.py" talk --pdf edited.pdf --original original.pdf。核对 changes.json 与 visual-changes.json。框外无变化仍需检查框内错字、截断及图表轴标。
+
 # 参数、示例与特殊情况
 
 ## 局部改稿的复核顺序

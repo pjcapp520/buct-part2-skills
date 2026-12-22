@@ -37,7 +37,11 @@ description: 按学术汇报工单生成或局部修订真实起始稿，保留�
 
 已有相同版本的真实 PDF 时用 --pdf 指定导出件。检查 presentation.pptx 中的原生标题、表格、图表工作簿和讲稿，保存真实导出的 presentation.pdf 与逐页 PNG。在本地打开 slide-review.html，它与各页 PNG 放在同一目录，按页并列展示实际画面、主张、时间、备注、限制和证据状态。manual_review 与 visual_review_required 需再看原件。核对 content-map.json、evidence.json、speaker-notes.md 和 render-checks.json。遇到溢出、漏字、图片裁切或来源缺失时重建对应页再导出。若缺少渲染器，保留可编辑成品，明确缺项。
 
-打开 [REFERENCE.md](REFERENCE.md) 的最小示例查看输入格式，再按需查阅参数、依赖和边界条件。示例数据只用于理解接口。
+## 保留段落格式的多处修订
+
+若同一形状有多个改动，先用 inspect 按页和对象编号读取原文，再在一个对象里同时写入 before、edits 和完整终稿 text。每项写明段落、唯一旧词和新词。旧版内容有变化就先核对当前文件。复核修改记录、正文、备注以及图表工作簿，导出后比对改动范围。
+
+更多参数和复核方法见 [REFERENCE.md](REFERENCE.md) 的首节。
 
 ## 交付前复核
 

@@ -195,6 +195,13 @@ def associations(df,spec):
 def analyze(df, spec):
     group, value = spec["group"], spec["value"]
     complete = df[group].notna() & df[group].astype(str).str.strip().ne("") & df[value].notna()
+    available=complete.copy()
+    extra=spec.get("complete_on",[])
+    if (not isinstance(extra,list) or any(not isinstance(c,str) or c not in df or c in (group,value) for c in extra)
+            or len(extra)!=len(set(extra)) or (extra and spec.get("design")=="paired")):
+        raise ValueError("Specify distinct additional complete_on columns for independent or descriptive analysis")
+    for c in extra:
+        complete &= df[c].notna() & df[c].astype(str).str.strip().ne("")
     obs = df.loc[complete].copy()
     if not pd.api.types.is_numeric_dtype(df[value]):
         raise ValueError("List the endpoint in numeric and verify its unit")
@@ -214,6 +221,14 @@ def analyze(df, spec):
                           "missing_endpoint_by_group":{str(k):int(v) for k,v in
                              df[value].isna().groupby(df[group],dropna=False).sum().items()}}
     design = spec.get("design", "describe")
+    if extra:
+        sensitivity={}
+        for key,part in df.loc[available].groupby(group,sort=False):
+            subset=part.loc[complete.loc[part.index],value]
+            sensitivity[str(key)]=dict(endpoint_n=len(part),included_n=len(subset),
+                endpoint_mean=float(part[value].mean()),included_mean=float(subset.mean()) if len(subset) else None)
+        report["population"].update(complete_on=extra,additional_exclusions=[
+            str(i) for i in df.index[available & ~complete]],endpoint_sensitivity=sensitivity)
     if design=="independent" and spec.get("unit_id"):
         units=obs[spec["unit_id"]].astype("string").str.strip()
         if units.isna().any() or units.eq("").any() or units.duplicated().any():
@@ -281,6 +296,21 @@ def analyze(df, spec):
             item["leave_one_out"]=influence(a,b,design=="paired",rows)
         comparisons.append({"first_minus_second": [left, right], **item})
     holm(comparisons)
+    if method=="mean" and comparisons:
+        m=len(comparisons)
+        report["interval_family"]={"planned":m,"confidence":level,
+            "method":"Bonferroni simultaneous t intervals. Holm adjustment applies to p-values separately."}
+        for comp in comparisons:
+            if "pointwise_ci" not in comp:
+                continue
+            critical=float(stats.t.isf((1-level)/(2*m),comp["df"]))
+            half=critical*comp["se"]
+            center=comp["mean_difference"]
+            if not math.isfinite(half):
+                raise ValueError("Check the planned family size and interval confidence")
+            comp["bonferroni_ci"]=[center-half,center+half]
+            comp["direction_at_family_confidence"]=("positive" if center-half>0 else
+                                                    "negative" if center+half<0 else "undetermined")
     if "practical_margin" in spec:
         margin=spec["practical_margin"]
         if (method!="mean" or not spec.get("unit") or type(margin) not in (float,int)
@@ -310,7 +340,8 @@ def export_contrasts(report,path):
     import csv
     names=["first","second","method","n1","n2","effect","estimate","unit","ci_level",
            "lo","hi","statistic","df","p","p_holm","direction","pointwise_interval","reason",
-           "margin","pointwise_vs_margin","standardized_effect","standardized_estimate"]
+           "margin","pointwise_vs_margin","standardized_effect","standardized_estimate",
+           "bonferroni_lo","bonferroni_hi","family_direction"]
     with path.open("w",encoding="utf-8",newline="") as stream:
         writer=csv.DictWriter(stream,fieldnames=names)
         writer.writeheader()
@@ -326,7 +357,10 @@ def export_contrasts(report,path):
                 p=row.get("p"),p_holm=row.get("p_holm"),direction=direction,pointwise_interval=meaning,reason=row.get("reason"),
                 margin=report.get("practical_margin",{}).get("magnitude"),pointwise_vs_margin=row.get("pointwise_vs_margin"),
                 standardized_effect=next((k for k in ("cohen_dz","hedges_g_pooled") if k in row),None),
-                standardized_estimate=row.get("cohen_dz",row.get("hedges_g_pooled"))))
+                standardized_estimate=row.get("cohen_dz",row.get("hedges_g_pooled")),
+                bonferroni_lo=row.get("bonferroni_ci",[None,None])[0],
+                bonferroni_hi=row.get("bonferroni_ci",[None,None])[1],
+                family_direction=row.get("direction_at_family_confidence")))
 
 
 if __name__ == "__main__":
@@ -334,6 +368,7 @@ if __name__ == "__main__":
     cfg = json.loads(config.read_text(encoding="utf-8-sig"))
     frame, provenance = read_table(cfg)
     results = analyze(frame, cfg)
+    dest.parent.mkdir(parents=True,exist_ok=True)
     write_json(dest, {**results, "audit": provenance, "scipy": scipy.__version__, "numpy": np.__version__})
     if results.get("comparisons"):
         export_contrasts(results,dest.with_suffix(".contrasts.csv"))

@@ -54,6 +54,8 @@ def white(rgb, override=None):
 
 def prepare_vector_call(func, kind, minimum, flatten, outline):
     sig=inspect.signature(func)
+    # Matplotlib 3.8's vector backends lack the extra mtext argument.
+    accepts_mtext="mtext" in inspect.signature(RendererBase._draw_text_as_path).parameters
     def adapted(*args,**kwargs):
         bound=sig.bind(*args,**kwargs)
         bound.apply_defaults()
@@ -96,7 +98,8 @@ def prepare_vector_call(func, kind, minimum, flatten, outline):
                     params["im"]=np.asarray(base).copy()
         if kind=="draw_text" and outline:
             return RendererBase._draw_text_as_path(params["self"],gc,params["x"],params["y"],params["s"],
-                       params["prop"],params["angle"],params.get("ismath",False),params.get("mtext"))
+                       params["prop"],params["angle"],params.get("ismath",False),
+                       **({"mtext":params.get("mtext")} if accepts_mtext else {}))
         return func(*bound.args,**bound.kwargs)
     return adapted
 
@@ -301,10 +304,20 @@ def eps_info(path):
     widths=[float(a) for a in re.findall(r"^\s*([\d.eE+-]+)\s+setlinewidth\b",body,re.M)]
     used=set(re.findall(r"/([^\s/]+)\s+[\d.]+\s+selectfont",body))
     supplied=set(re.findall(r"/FontName\s+/(\S+)\s+def",s))
-    types=set(re.findall(r"/FontType\s+(\d+)\s+def",s))
+    # Inspect each definition separately. Older writers supply Type 42 plus a
+    # conditional Type 3 fallback for interpreters lacking a TrueType rasterizer.
+    embedded=set()
+    for block in re.split(r"FontName\s+currentdict\s+end\s+definefont\s+pop",s.split("%%EndProlog")[0])[:-1]:
+        names=re.findall(r"/FontName\s+/(\S+)\s+def",block)
+        types=re.findall(r"/FontType\s+(\d+)\s+def",block)
+        fallback=(types==["42","3"] and re.search(r"42\s+/FontType\s+resourcestatus\b",block)
+                  and "no TrueType rasterizer" in block and "TrueDict begin sfnts" in block)
+        if (len(names)==1 and (types==["42"] or fallback)
+                and re.search(r"/sfnts\s*\[\s*<[A-Fa-f0-9\s]{64,}",block)):
+            embedded.add(names[0])
     if not used and not supplied and not re.search(r"\b(?:show|glyphshow|selectfont)\b",body):
         style="outline"
-    elif used and used<=supplied and types=={"42"} and "/sfnts" in s and "glyphshow" in body:
+    elif used and used<=embedded and "glyphshow" in body:
         style="Type 42"
     else:
         style="unverified"

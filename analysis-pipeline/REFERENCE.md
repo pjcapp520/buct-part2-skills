@@ -1,3 +1,42 @@
+# 先核对数据来源，再决定如何分析
+
+## 复跑代码与原始输入分开保存
+
+先完成 pipeline.py 的分析及带 plan.json 的复核，再在工作目录执行以下命令。第一条导出分析所用的四个脚本、计划摘要、输入文件的名称与摘要、环境版本和预期数值文件摘要，不复制原始数据。第二条要求 data 目录中已有同名的原始快照和关联表。
+
+    python "$S/pipeline.py" --replay-pack plan.json run code
+    python code/pipeline.py --replay data rerun
+
+代码和复跑输出都要指定新目录。replay-check.json 列出 CSV 和统计 JSON 的逐字节差异。先核对数据源、脚本、SQL 顺序、操作系统换行和依赖版本再解释差异。主图与实际报告需另做科学和视觉检查。若交付代码需匹配指定文件名，按工单组织并重试实际调用。explore.py 的复跑应单独保留 explore.py、source.py 和实际配置。
+## 从快照或数据库开始
+
+先核对字典、出处、版本、记录粒度与列顺序。用下面的命令列出 SQLite 表的字段、主键位置和行数。随后在配置中填写只读 sql 及 params，并保留确定性排序。若两份材料实际表示同一批记录，用 source.py 的双源比较检查差异。不得直接拼接或为得到预想行数删除重复行。
+
+    python "$S/source.py" --catalog input.sqlite schema.json
+
+无表头文件须明确填写 "header":false 和完整有序的 names。只有确认整条空行不代表缺失观测时才可设 "skip_empty_records":true，跳过的逻辑记录号写入 import.json。数值列与编号列分开，避免丢失前导零。字段包含分隔符时按 CSV 引号规则读取，缺失码按列声明。
+
+## 无分组的连续变量与相关矩阵
+
+用 Python 3.10+、pandas、NumPy 和 SciPy，绘图时再加载 Matplotlib。把下面示例的字段替换成字典中的真实列名。仅在任务确实需要图时开启 matrix_plot。二维主图、组间效应或配对比较应使用各自的专用入口。
+
+    {"file":"measures.csv","numeric":["load","shift","signal"],"association_method":"spearman",
+     "labels":{"load":"Load","shift":"Shift","signal":"Signal"},"matrix_plot":true}
+
+    python "$S/explore.py" numeric.json wide
+
+示例输出包括 observations.csv、profile.csv、correlations.csv、analysis.json 和 analysis.md。源记录从 1 开始，profile.csv 报告有效数、缺失数、均值、样本标准差、分位数和范围。矩阵下三角按变量对取完整值，每格写出 n，少于三对或常量记 NA。Pearson 衡量线性关系，Spearman 先对并列值取平均秩。程序以另一种计算方式逐格复算。开启绘图将得到 matrix.png、matrix.pdf、matrix.svg，核对标签、图例与单元格，2 至 16 个变量一幅。标签较长时提供可追溯的短名。不同单元格的样本可不同，合并相关性不能代表各组内关系。
+
+模型仅在研究问题和数据结构需要时启用。计划中另外指定 "predictors":["load","shift"] 与 "value":"signal"。普通线性回归含截距，按共同完整样本计算，在原单位下报告系数。查看 coefficients.csv、residuals.csv 的记录号、拟合值、残差和杠杆值。记录排除数。检查线性、残差与杠杆点，核实同一单位是否被重复测量。样本不足、常量或完全共线时改回描述并说明原因。近乎完美拟合、极端杠杆或病态设计时不报区间。仅在能说明独立性时设 design=independent 并尽可能提供 unit_id，区间为 HC3 稳健标准误的近似逐项 t 区间，未校正多重比较。留一法 RMSE 指按观测逐条剔除的内部检验，不能替代外部验证。聚类、时间依赖、复杂抽样及因果推断另选相应模型。
+
+## 让结果字段直接对应成品
+
+工单需要从其他 JSON 复制数值或数组时，可为 check_case.py 的 --finalize 和复查命令都追加 --bindings map.json。先用原始工单确定字段含义。映射文件是一个数组，每条给出相对这个文件的来源路径、来源键路径、结果键路径。数组下标从零开始。例如下面把统计文件中的总条数写入草稿已有的 summary 对象。
+
+    [{"file":"analysis.json","source":["records"],"target":["summary","n"]}]
+
+这是接口示例。按实际文件替换，草稿要包含父对象和其余必需字段。值以文件中的 JSON 类型为准。程序拒绝冲突、重复映射或用 result.json 自证，未通过检查时保留旧结果。重新生成上游文件后，应重新执行复查。结论、状态、解释和不确定性只能按实际完成情况填写。工单要求舍入或另作推导的值请显式计算并记录精度，不做直接映射。
+
 ## 从原始数据复核最终报告
 
 只运行 --verify run 可检查已有产物的摘要及文件间一致性。源文件可访问时务必再运行带计划的命令，检查请求使用的查询、输入文件和处理后每个字段。数据库查询请使用稳定的 ORDER BY 并保留只读快照。检查 verification.json 中的 checked_plan_and_inputs。

@@ -194,6 +194,17 @@ def review(folder, external=None, original=None):
             missing=[s for s in plan.get("must_show",[]) if not literal_hits(body,s)]
             stale=[s for s in plan.get("must_not_show",[]) if literal_hits(body,s)]
             slots=slot_review(page,objects["slides"][i]["objects"],plan.get("slot_typography",[]))
+            proofs=[]
+            for proof in (mapping or {}).get("claim_trace",[]):
+                if proof["page"]!=i+1:
+                    continue
+                x,y,w,h=proof["box"]
+                region=pdf.Rect(x*page.rect.width-3,y*page.rect.height-3,
+                                (x+w)*page.rect.width+3,(y+h)*page.rect.height+3)
+                visible=bool(literal_hits(page.get_text(clip=region),proof["literal"]))
+                proofs.append(dict(shape_id=proof["shape_id"],literal=proof["literal"],visible=visible))
+                if not visible:
+                    failures.append(dict(page=i+1,missing_in_target=proof["literal"],shape_id=proof["shape_id"]))
             for measurement in slots:
                 if measurement["issues"]:
                     failures.append({"page":i+1,"slot_typography":measurement})
@@ -228,7 +239,7 @@ def review(folder, external=None, original=None):
                 "title_matches_pdf":title in normalized if title else None,
                 "preview_sha256":digest(preview.read_bytes()),"verify_table_cells":missing_cells,
                 "review_overlaps":list(overlaps(objects["slides"][i]["objects"])),
-                "small_text_under_12pt":tiny,"text_outside_page":bounds,"slot_typography":slots,
+                "small_text_under_12pt":tiny,"text_outside_page":bounds,"slot_typography":slots,"claims":proofs,
                 "has_notes":bool(objects["slides"][i]["notes"].strip()),
                 "font_names": sorted({f[3] for f in page.get_fonts()}),
                 "verify_text_ids": absent, "off_slide_ids": outside,

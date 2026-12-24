@@ -35,16 +35,27 @@ def read_table(spec):
         frame = pd.read_excel(path, sheet_name=spec["sheet"], dtype=str, keep_default_na=False)
     else:
         delim = spec.get("delimiter", "\t" if path.suffix.lower() == ".tsv" else ",")
+        headerless=spec.get("header",True) is False
+        if headerless != ("names" in spec):
+            raise ValueError("Set header=false together with the complete ordered names from the data dictionary")
+        records=[]
+        skipped=[]
         with path.open(encoding=spec.get("encoding", "utf-8-sig"), newline="") as file:
             reader=csv.reader(file,delimiter=delim,strict=True)
-            names=next(reader,[])
+            names=spec["names"] if headerless else next(reader,[])
+            if not isinstance(names,list) or not all(isinstance(x,str) for x in names):
+                raise ValueError("Provide an ordered list of column names")
             for index,row in enumerate(reader,1):
+                if not row and spec.get("skip_empty_records") is True:
+                    skipped.append(index)
+                    continue
                 if len(row)!=len(names):
                     raise ValueError(f"Malformed record {index}. Check field counts and blank lines")
+                records.append(row)
         if not names or len(names) != len(set(names)) or any(not col.strip() for col in names):
             raise ValueError("CSV header must be nonempty and unique before type inference")
-        frame = pd.read_csv(path, sep=delim, dtype=str, keep_default_na=False,
-                            encoding=spec.get("encoding", "utf-8-sig"), skip_blank_lines=False)
+        frame = pd.DataFrame.from_records(records,columns=names)
+        audit.update(header_present=not headerless,skipped_blank_records=skipped,delimiter=delim)
     if frame.empty or frame.columns.duplicated().any():
         raise ValueError("Empty selection or ambiguous column names")
     audit["columns"] = list(frame)
@@ -172,7 +183,37 @@ def reconcile(cfg,out):
     return report
 
 
+def catalog(path,dest):
+    """Read only a database's schema and row counts before writing a query."""
+    path=path.resolve()
+    if not path.is_file() or dest.resolve()==path or dest.exists():
+        raise ValueError("Choose an existing input and unused output file")
+    tables=[]
+    db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        for name,kind in db.execute("SELECT name,type FROM sqlite_master WHERE type IN ('table','view') ORDER BY name"):
+            if name.startswith("sqlite_"):
+                continue
+            entry=dict(name=name,kind=kind)
+            quoted='"'+name.replace('"','""')+'"'
+            if kind=="table":
+                entry["columns"]=[dict(index=k,name=c,declared=t,not_null=bool(nn),pk_position=pk)
+                    for k,c,t,nn,default,pk in db.execute("PRAGMA table_info("+quoted+")")]
+                entry["rows"]=db.execute("SELECT COUNT(*) FROM "+quoted).fetchone()[0]
+            tables.append(entry)
+    finally:
+        db.close()
+    write_json(dest,dict(source=path.name,sha256=hashlib.sha256(path.read_bytes()).hexdigest(),objects=tables))
+    print("Read-only catalog:",len(tables),"tables or views. Check row grain before joins.")
+
+
 if __name__=="__main__":
+    if sys.argv[1:2]==["--catalog"]:
+        catalog(*map(Path,sys.argv[2:]))
+        sys.exit(0)
     config,out=map(Path,sys.argv[1:])
     report=reconcile(json.loads(config.read_text(encoding="utf-8-sig")),out)
     print("Matched records",report["matched"],"all mapped values agree",report["all_match"])

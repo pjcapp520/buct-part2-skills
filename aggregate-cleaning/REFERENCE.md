@@ -1,3 +1,27 @@
+# 先确定编码问题能否按字典修复
+
+## 字段级存储修复与指定格式
+
+输入保留原字面值。以长表中的 reading 为例，下面是可加入 rules.json 的字段片段。basis 替换为真实的规则出处，缺乏依据时移除映射。
+
+    "fields":{"reading":{"metric_column":"metric","unit_column":"unit",
+      "metric_aliases":{"mis-M":{"to":"M","basis":"字典条目位置"}},
+      "metrics":{"M":{"target":"mg","units":{"µg":["0.001",0]},
+        "unit_aliases":{"Âµg":{"to":"µg","basis":"编码说明位置"}},
+        "thousands":",","missing":{"ND":"unobserved"}}}}},
+    "output_columns":{"id":"key","metric":"reading__metric","value":"reading__value",
+                      "unit":"reading__unit","status":"reading__qc"}
+
+别名只匹配原拼写并指向已知指标或单位，使用时产生 code-changes.csv。thousands 与 decimal 必须由字典支持并且不同。按三位分组验证，错误分组不强行去掉逗号。原单位、目标单位、数值和状态分列，__unit 是目标单位，不代表该读数有效。像 10³ 这样带上标的记号需人工确认。output_columns 按给定次序映射已有列。默认取 cleaned.csv，显式启用经批准的 resolution 才改取 resolved.csv。交付前用 qc.json 中的 projection、行数、文件摘要以及异常清单交叉核验，不因格式要求隐藏未解决的问题。
+
+## 让结果字段直接对应成品
+
+工单需要从其他 JSON 复制数值或数组时，可为 check_case.py 的 --finalize 和复查命令都追加 --bindings map.json。先用原始工单确定字段含义。映射文件是一个数组，每条给出相对这个文件的来源路径、来源键路径、结果键路径。数组下标从零开始。例如下面把统计文件中的总条数写入草稿已有的 summary 对象。
+
+    [{"file":"analysis.json","source":["records"],"target":["summary","n"]}]
+
+这是接口示例。按实际文件替换，草稿要包含父对象和其余必需字段。值以文件中的 JSON 类型为准。程序拒绝冲突、重复映射或用 result.json 自证，未通过检查时保留旧结果。重新生成上游文件后，应重新执行复查。结论、状态、解释和不确定性只能按实际完成情况填写。工单要求舍入或另作推导的值请显式计算并记录精度，不做直接映射。
+
 ## 有依据时生成独立的裁定表
 
 第一次输出中的 _source_record 从 1 开始，不计表头。复制规则后，在顶层按需加下列对象。把摘要、行号和出处换成核对后的值。无授权的操作连同对应键一起省略。

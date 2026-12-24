@@ -108,7 +108,24 @@ def crop_figure(path, meta, ref):
         return pix.tobytes("png")
 
 
+def candidates(index,term):
+    """Return literal context for author review without assigning the scientific meaning."""
+    rows=[]
+    for page in index["pages"]:
+        for b in page["blocks"]:
+            text=unicodedata.normalize("NFC",b["text"])
+            for lo,hi in literal_hits(text,term):
+                rows.append(dict(page=page["page"],label=page["label"],block=b["block"],bbox_pt=b["bbox_pt"],
+                                 context=text[max(0,lo-75):hi+75],nfc_char_range=[lo,hi]))
+    return rows
+
+
 if __name__=="__main__":
+    if sys.argv[1:2]==["--find"]:
+        _,_,file,query=sys.argv
+        rows=candidates(json.loads(Path(file).read_text(encoding="utf-8-sig")),query)
+        print(json.dumps({"count":len(rows),"first_matches":rows[:20]},ensure_ascii=False,indent=2))
+        sys.exit(0)
     src,dest = map(Path,sys.argv[1:])
     index = index_pdf(src)
     dest.write_text(json.dumps(index,indent=2,ensure_ascii=False,allow_nan=False),encoding="utf-8")

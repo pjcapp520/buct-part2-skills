@@ -46,6 +46,16 @@ def measure(raw, unit, rule):
         return "", statuses[value]
     if value.startswith(("<", ">", "≤", "≥")):
         return "", "censored"
+    if "thousands" in rule:
+        sep=rule["thousands"]
+        dec=rule.get("decimal",".")
+        if sep not in (",","."," ","\u202f","\u00a0","'") or dec not in (",",".") or sep==dec:
+            raise ValueError("Check dictionary decimal point and thousands separator")
+        if sep in value:
+            expr=r"[+-]?[0-9]{1,3}(?:"+re.escape(sep)+r"[0-9]{3})+(?:"+re.escape(dec)+r"[0-9]+)?"
+            if not re.fullmatch(expr,value):
+                return "","grouping_review"
+            value=value.replace(sep,"")
     if rule.get("decimal") == "," and "." not in value:
         value = value.replace(",", ".")
     if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
@@ -118,7 +128,7 @@ def adjudicate(cfg,report,rows,out):
         row=rows[i-1]
         spec=cfg["fields"][col]
         if "metrics" in spec:
-            code=text(row[spec["metric_column"]])
+            code=row.get(col+"__metric",text(row[spec["metric_column"]]))
             if code not in spec["metrics"]:
                 raise ValueError("Unknown metric. First supply an approved conversion rule.")
             spec=spec["metrics"][code]
@@ -155,12 +165,42 @@ def adjudicate(cfg,report,rows,out):
         "basis":"resolved.csv is a separate view. Original QC and summaries are pre-resolution."}
 
 
+def dictionary_code(raw,spec,kind,record,col,changes):
+    mapping=spec.get(kind+"_aliases",{})
+    if raw not in mapping:
+        return text(raw)
+    entry=mapping[raw]
+    value=entry.get("to")
+    if not raw.strip() or not isinstance(value,str) or not value.strip() or not entry.get("basis","").strip():
+        raise ValueError("Use literal nonempty codes and record the dictionary entry behind each alias")
+    if kind=="metric" and text(value) not in spec.get("metrics",{}):
+        raise ValueError("Metric alias must point to an approved metric")
+    if kind=="unit" and text(value) not in {text(spec["target"]),*spec.get("units",{})}:
+        raise ValueError("Unit alias must point to a known conversion")
+    changes.append(dict(record=record,field=col,kind=kind,raw=raw,canonical=text(value),basis=entry["basis"]))
+    return text(value)
+
+
+def project(rows,columns,path):
+    if (not isinstance(columns,dict) or not columns or not set(columns.values())<=set(rows[0])
+            or not all(name.strip() for name in columns)):
+        raise ValueError("Map each requested output header to a saved column, without guessed values")
+    selected=[{k:r[v] for k,v in columns.items()} for r in rows]
+    with path.open("w",newline="",encoding="utf-8") as stream:
+        writer=csv.DictWriter(stream,list(columns))
+        writer.writeheader()
+        writer.writerows(selected)
+    with path.open(encoding="utf-8",newline="") as stream:
+        if list(csv.DictReader(stream))!=selected:
+            raise ValueError("Recheck projected output rows")
+
+
 def run(source, rules, out):
     cfg = json.loads(rules.read_text(encoding="utf-8-sig"))
     if not cfg.get("fields"):
         raise ValueError("Select fields explicitly")
     if any((out/n).resolve() in (source.resolve(),rules.resolve())
-           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv","by_group.csv","resolved.csv","decisions.csv"]):
+           for n in ["cells.csv","qc.json","quality.csv","exceptions.csv","cleaned.csv","by_group.csv","resolved.csv","decisions.csv","code-changes.csv","delivery.csv"]):
         raise ValueError("Use an output directory separate from the inputs")
     for spec in cfg["fields"].values():
         ruleset = spec["metrics"].values() if "metrics" in spec else [spec]
@@ -200,10 +240,12 @@ def run(source, rules, out):
     groups = defaultdict(list)
     observed = []
     added = [f"{col}__{tag}" for col in cfg["fields"] for tag in ("value","unit","qc")]
+    added.extend(col+"__metric" for col,spec in cfg["fields"].items() if "metric_column" in spec)
     added += ["_source_record","_duplicate_group"]
     if set(added).intersection(headers):
         raise ValueError("Generated field name collides with source")
     cleaned = []
+    code_changes=[]
     for i, row in enumerate(rows, 1):
         if None in row or None in row.values():
             raise ValueError(f"Malformed record {i}")
@@ -215,12 +257,15 @@ def run(source, rules, out):
             missing_fields[i]=[k for k,s in zip(keys,key) if not s]
         retained = {**row, "_source_record":i, "_duplicate_group":""}
         for col, spec in cfg["fields"].items():
-            metric = text(row[spec["metric_column"]]) if "metric_column" in spec else col
+            metric = dictionary_code(row[spec["metric_column"]],spec,"metric",i,col,code_changes) if "metric_column" in spec else col
             rule = spec.get("metrics", {}).get(metric) if "metrics" in spec else spec
+            if "metric_column" in spec:
+                retained[col+"__metric"]=metric
             raw_unit = row[spec["unit_column"]] if "unit_column" in spec else spec.get("source_unit", "")
             unit = text(raw_unit)
             val,flag,embedded,part="","unknown_metric","",row[col]
             if rule:
+                unit=dictionary_code(raw_unit,rule,"unit",i,col,code_changes)
                 part,unit,embedded,error=split_measurement(row[col],unit,rule)
                 val,flag=("",error) if error else measure(part,unit,rule)
             retained[col+"__value"] = val
@@ -254,7 +299,7 @@ def run(source, rules, out):
             vals=[cleaned[i-1][col+"__value"] for i in ids]
             units={cleaned[i-1][col+"__unit"] for i in ids}
             key_field=cfg["fields"][col].get("metric_column")
-            if key_field and len({text(rows[i-1][key_field]) for i in ids})>1:
+            if key_field and len({cleaned[i-1][col+"__metric"] for i in ids})>1:
                 agreement[col]="different_metrics"
             elif len(units)!=1 or "" in vals:
                 agreement[col]="unresolved"
@@ -398,6 +443,21 @@ def run(source, rules, out):
         report["table_sha256"]["by_group.csv"]=hashlib.sha256((out/"by_group.csv").read_bytes()).hexdigest()
     if "resolution" in cfg:
         adjudicate(cfg,report,saved,out)
+    if code_changes:
+        with (out/"code-changes.csv").open("w",encoding="utf-8",newline="") as stream:
+            writer=csv.DictWriter(stream,list(code_changes[0]))
+            writer.writeheader()
+            writer.writerows(code_changes)
+        if len(reread("code-changes.csv"))!=len(code_changes):
+            raise ValueError("Code change log mismatch")
+        report["code_changes"]=len(code_changes)
+        report["table_sha256"]["code-changes.csv"]=hashlib.sha256((out/"code-changes.csv").read_bytes()).hexdigest()
+    if "output_columns" in cfg:
+        selected=reread("resolved.csv") if "resolution" in cfg else saved
+        project(selected,cfg["output_columns"],out/"delivery.csv")
+        report["projection"]=dict(rows=len(selected),columns=cfg["output_columns"],
+                                  source="resolved.csv" if "resolution" in cfg else "cleaned.csv")
+        report["table_sha256"]["delivery.csv"]=hashlib.sha256((out/"delivery.csv").read_bytes()).hexdigest()
     (out / "qc.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("records", len(rows), "cells", len(observed), "duplicate groups", len(duplicates))
 

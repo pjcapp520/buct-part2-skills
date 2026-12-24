@@ -1,3 +1,25 @@
+# 让换图后的角色、方向和节点数量保持一致
+
+## 一次确认，跨图复用
+
+在现有计划中使用 pack_assets=true 和经确认的 stages，例如 {"in":"lead","out":"finish"}。面板中若已有 data-step 内容且值与 stages 一致，可用下面的计划片段。普通图仍按 id 手工绑定。元素缺少 id 时先 inspect 生成工作副本。只有图标替换才需额外提供本地坐标的 box 或 data-box。
+
+    {"file":"work.svg","output":"unified.svg","stage_attribute":"data-step",
+     "expected_stages":{"in":1,"out":1},
+     "flow":[{"id":"edge","from":"a","to":"b","marker":"end","tolerance":1}]}
+
+复用时将 series.json 和 assets 目录一同复制。新计划只需指定 "series_file":"library/series.json"、pack_assets 与新 panels。没有外部图标时也可直接复用 series.json。不要同时传入另一套 roles 或 stages。查看 asset-map.json 中各实例的素材摘要、stage_counts 和 verified_flow。
+
+flow 适用于同一坐标系中的 line、直接声明 marker-end 的箭头，以及 rect 或带核实过 data-box 的组。tolerance 以 SVG 用户单位计。连线两端必须各自落在对应框或容差内且不能混淆。带变换、曲线或复合样式的连接需另行核对。变更后检查文字与节点对应关系、阅读方向、阶段数和保护区像素。颜色相同不能作为同一科学角色的依据。
+
+## 让结果字段直接对应成品
+
+工单需要从其他 JSON 复制数值或数组时，可为 check_case.py 的 --finalize 和复查命令都追加 --bindings map.json。先用原始工单确定字段含义。映射文件是一个数组，每条给出相对这个文件的来源路径、来源键路径、结果键路径。数组下标从零开始。例如下面把统计文件中的总条数写入草稿已有的 summary 对象。
+
+    [{"file":"analysis.json","source":["records"],"target":["summary","n"]}]
+
+这是接口示例。按实际文件替换，草稿要包含父对象和其余必需字段。值以文件中的 JSON 类型为准。程序拒绝冲突、重复映射或用 result.json 自证，未通过检查时保留旧结果。重新生成上游文件后，应重新执行复查。结论、状态、解释和不确定性只能按实际完成情况填写。工单要求舍入或另作推导的值请显式计算并记录精度，不做直接映射。
+
 ## 处理样式表覆盖与局部例外
 
     python "$S/series.py" inline input.svg work.svg inventory.json

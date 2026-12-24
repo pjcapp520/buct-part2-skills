@@ -2,6 +2,7 @@
 import copy
 import csv
 import hashlib
+import math
 import json
 import re
 import tempfile
@@ -344,6 +345,91 @@ def compare_pixels(source, png, boxes):
     return checks
 
 
+def plan_stages(root,panel,stages):
+    """Only use explicit stage codes on the source. Never infer semantics from color."""
+    items=panel.setdefault("bindings",[])
+    if not panel.get("stage_attribute"):
+        return
+    attr=panel["stage_attribute"]
+    if not re.fullmatch(r"data-[\w-]+",attr):
+        raise ValueError("Specify an approved data-* stage attribute")
+    manual={item['id']:item for item in items}
+    def visit(node):
+        if node.tag in (SVG+'defs',SVG+'marker',SVG+'clipPath',SVG+'symbol',SVG+'mask',SVG+'pattern'):
+            return
+        if attr in node.attrib:
+            key=node.get("id")
+            code=node.get(attr)
+            if not key or code not in stages:
+                raise ValueError(f"Inspect missing id or unknown stage {code} before reuse")
+            if key in manual:
+                item=manual[key]
+                if item.get('stage',code)!=code:
+                    raise ValueError(f"Stage attribution conflicts with approved binding for {key}")
+            else:
+                item={"id":key}
+                items.append(item)
+            item["stage"]=code
+            if "data-box" in node.attrib:
+                box=[float(t) for t in re.split(r"[\s,]+",node.get("data-box").strip())]
+                if (len(box)!=4 or not all(map(math.isfinite,box)) or min(box[2:])<=0 or item.get("box",box)!=box):
+                    raise ValueError(f"Check {key} icon bounds")
+                item["box"]=box
+        for child in node:
+            visit(child)
+    visit(root)
+    if not items:
+        raise ValueError("No stage annotations found")
+
+
+def flow_check(root,panel):
+    """Verify each specified directed connector in a common SVG coordinate system."""
+    nodes={el.get("id"):el for el in root.iter() if el.get("id")}
+    parent={el:p for p in root.iter() for el in p}
+    evidence=[]
+    seen=set()
+    def find(key):
+        if key not in nodes:
+            raise ValueError(f"Missing flow element {key}")
+        n=nodes[key]
+        while n is not root:
+            if n.get("transform") or "transform" in n.get("style","") or n.tag==SVG+"svg":
+                raise ValueError("Compare flow with untransformed elements only")
+            n=parent[n]
+        return nodes[key]
+    def box(key):
+        n=find(key)
+        if n.tag==SVG+"rect":
+            bounds=[float(n.get(k,"0")) for k in ("x","y","width","height")]
+        elif n.tag==SVG+"g" and n.get("data-box"):
+            bounds=list(map(float,re.split(r"[\s,]+",n.get("data-box").strip())))
+        else:
+            raise ValueError("Flow nodes require rect or a group with verified data-box")
+        if len(bounds)!=4 or not all(map(math.isfinite,bounds)) or min(bounds[2:])<=0:
+            raise ValueError("Invalid flow node geometry")
+        return bounds
+    def gap(a,b,bb):
+        x,y,w,h=bb
+        return math.hypot(max(x-a,0,a-x-w),max(y-b,0,b-y-h))
+    for rule in panel.get("flow",[]):
+        line=find(rule["id"])
+        if line in seen or line.tag!=SVG+"line" or rule["from"]==rule["to"]:
+            raise ValueError("Use each straight connector once, between distinct nodes")
+        seen.add(line)
+        values=[float(line.get(k,"0")) for k in ("x1","y1","x2","y2")]
+        x1,y1,x2,y2=values
+        pad=float(rule.get("tolerance",1))
+        a,b=box(rule["from"]),box(rule["to"])
+        marker=line.get("marker-end")
+        if not all(map(math.isfinite,values+[pad])) or pad<0 or not marker or line.get('marker-start') or (
+                "marker" in line.get("style","") or marker!="url(#"+rule["marker"]+")" or
+                find(rule["marker"]).tag!=SVG+"marker" or max(gap(x1,y1,a),gap(x2,y2,b))>pad
+                or gap(x1,y1,b)<=pad or gap(x2,y2,a)<=pad):
+            raise ValueError(f"Check flow direction, attachment or arrowhead at {rule['id']}")
+        evidence.append(dict(rule,coordinates=values,start_box=a,end_box=b))
+    return evidence
+
+
 def build(plan, out):
     spec = json.loads(plan.read_text(encoding="utf-8-sig"))
     base = plan.parent
@@ -358,6 +444,13 @@ def build(plan, out):
                     raise ValueError("Ambiguous term replacement. Check file, id and literal text")
                 terms[key]={k:row[k] for k in ("original","replacement")}
     asset_base=base
+    if "series_file" in spec:
+        if set(spec)&{"roles","roles_file","stages"}:
+            raise ValueError("Do not override approved series definitions")
+        file=base/spec["series_file"]
+        bundle=json.loads(file.read_text(encoding="utf-8-sig"))
+        spec["roles"],spec["stages"]=bundle["roles"],bundle["stages"]
+        asset_base=file.parent
     if spec.get("roles_file"):
         if "roles" in spec:
             raise ValueError("Choose a single source of role definitions")
@@ -398,6 +491,8 @@ def build(plan, out):
         written.add(name)
         tree = read_svg(source)
         root = tree.getroot()
+        plan_stages(root,panel,stages)
+        flow=flow_check(root,panel)
         binding = []
         for item in panel["bindings"]:
             if "stage" in item:
@@ -440,6 +535,8 @@ def build(plan, out):
             apply_style(node, role.get("style", {}))
             record = dict(item)
             if "asset" in role:
+                if "box" not in item:
+                    raise ValueError(f"Supply the confirmed icon box for {item['id']}")
                 if node.tag != SVG+"g" or any(c.tag in (SVG+"text",SVG+"tspan")
                        or any(k.startswith("marker-") for k in c.attrib)
                        or (c is not node and c.get("id") in keys) for c in node.iter()):
@@ -472,6 +569,8 @@ def build(plan, out):
             raise ValueError("Choose a separate output directory")
         tree.write(target,encoding="utf-8",xml_declaration=True)
         saved = read_svg(target)
+        if flow_check(saved.getroot(),panel)!=flow:
+            raise ValueError("Connector mapping changed after styling")
         inheritance=check_inheritance(saved.getroot(),binding,spec["roles"])
         if geometry(saved.getroot(),replaced) != fingerprint:
             raise ValueError("Geometry outside the approved icons changed")
@@ -484,7 +583,7 @@ def build(plan, out):
         records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
                         "protected_nodes":protected,"protected_pixels":checked,"viewBox":root.get("viewBox"),"color_samples":swatches,
                         "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
-                        "verified_inheritance":inheritance,
+                        "verified_inheritance":inheritance,"verified_flow":flow,
                         "role_counts":dict(usage),"stage_counts":dict(counts), "geometry_sha256":fingerprint,
                         "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
     if used_terms!=set(terms):
@@ -508,6 +607,9 @@ def build(plan, out):
               "role_counts":dict(sum((Counter(r["role_counts"]) for r in records),Counter()))}
     (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")
+    if spec.get("pack_assets") or not any("asset" in r for r in spec["roles"].values()):
+        (out/"series.json").write_text(json.dumps(dict(roles=spec["roles"],stages=stages),
+            ensure_ascii=False,indent=2),encoding="utf-8")
     print("Rendered panels",list(sorted(written)))
 
 

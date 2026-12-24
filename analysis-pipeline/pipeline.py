@@ -4,6 +4,8 @@ import math
 import csv
 import hashlib
 import io
+import importlib.metadata
+import shutil
 import sys
 from pathlib import Path
 
@@ -313,7 +315,66 @@ def run(cfg, out):
     print(checks)
 
 
+def replay_pack(plan,results,dest):
+    """Bundle only the code and verified plan. Inputs remain with the data owner."""
+    cfg=json.loads(plan.read_text(encoding="utf-8-sig"))
+    verify(results,cfg)
+    inputs={}
+    for name,item in [("primary",cfg)]+([("lookup",cfg["lookup"])] if "lookup" in cfg else []):
+        source=Path(item["file"])
+        if any(i["file"]==source.name for i in inputs.values()):
+            raise ValueError("Use distinct source basenames before building replay code")
+        inputs[name]=dict(file=source.name,sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+        item["file"]=source.name
+    audit=json.loads((results/"audit.json").read_text(encoding="utf-8"))
+    checks={k:v for k,v in audit["sha256"].items() if k.endswith(".csv") or k=="statistics.json"}
+    if dest.exists():
+        raise ValueError("Choose an unused replay folder")
+    dest.mkdir(parents=True)
+    modules=("numpy","scipy","pandas","matplotlib","Pillow")
+    if any(Path(i["file"]).suffix.lower() in (".xlsx",".xlsm") for i in inputs.values()):
+        modules+=("openpyxl",)
+    packages=[m+"=="+importlib.metadata.version(m) for m in modules]
+    (dest/"requirements.txt").write_text("\n".join(packages)+"\n",encoding="utf-8")
+    hashes={}
+    for filename in ("source.py","pipeline.py","plot.py","contrasts.py"):
+        source=Path(__file__).parent/filename
+        shutil.copyfile(source,dest/filename)
+        hashes[filename]=hashlib.sha256(source.read_bytes()).hexdigest()
+    write_json(dest/"replay.json",dict(inputs=inputs,analysis=cfg,plan_sha256=plan_digest(cfg),
+                                      scripts=hashes,expected=checks,python=sys.version.split()[0]))
+    print("Run python pipeline.py --replay INPUT_DIRECTORY NEW_OUTPUT from the code directory")
+
+
+def replay(source,dest):
+    root=Path(__file__).resolve().parent
+    meta=json.loads((root/"replay.json").read_text(encoding="utf-8"))
+    cfg=meta["analysis"]
+    if dest.exists() or plan_digest(cfg)!=meta["plan_sha256"]:
+        raise ValueError("Check replay plan or choose a fresh destination")
+    for file,digest in meta["scripts"].items():
+        if hashlib.sha256((root/file).read_bytes()).hexdigest()!=digest:
+            raise ValueError(f"Script changed since original run: {file}")
+    for name,item in meta["inputs"].items():
+        path=source/item["file"]
+        if Path(item["file"]).name!=item["file"] or hashlib.sha256(path.read_bytes()).hexdigest()!=item["sha256"]:
+            raise ValueError(f"Input snapshot mismatch for {name}")
+        (cfg if name=="primary" else cfg["lookup"])["file"]=str(path.resolve())
+    run(cfg,dest)
+    changes=[k for k,v in meta["expected"].items() if hashlib.sha256((dest/k).read_bytes()).hexdigest()!=v]
+    write_json(dest/"replay-check.json",dict(compared=list(meta["expected"]),differences=changes))
+    if changes:
+        raise ValueError(f"Review differing numeric outputs and library versions: {changes}")
+    print("Reproduced",len(meta["expected"]),"record, statistics and mark files")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2]==["--replay-pack"]:
+        replay_pack(*map(Path,sys.argv[2:]))
+        sys.exit(0)
+    if sys.argv[1:2]==["--replay"]:
+        replay(*map(Path,sys.argv[2:]))
+        sys.exit(0)
     if len(sys.argv) in (3,4) and sys.argv[1]=="--verify":
         cfg=json.loads(Path(sys.argv[3]).read_text(encoding="utf-8-sig")) if len(sys.argv)==4 else None
         print(verify(Path(sys.argv[2]),cfg))

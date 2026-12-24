@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import io
+import os
+from copy import deepcopy
 import json
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.util import Pt
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from PIL import Image
-from paper import index_pdf, locate, crop_figure
+from paper import index_pdf, locate, crop_figure, literal_hits
 from evidence_table import read_sources,bind_cells,audit_saved,check_workbook
 
 
@@ -40,6 +42,12 @@ def describe(shape, deck):
         record["table"] = [[cell.text for cell in row.cells] for row in shape.table.rows]
     if shape.has_chart:
         record["chart"] = [{"name": s.name, "values": list(s.values)} for s in shape.chart.series]
+        try:
+            record["chart_type"]=str(shape.chart.chart_type)
+            metadata=chart_fields(shape)
+            record["chart_options"]={k:v for k,v in metadata.items() if k not in ("kind","series","categories")}
+        except (AttributeError,ValueError,IndexError,NotImplementedError):
+            record["chart_review"]="Check chart kind, axes and labels manually before transfer"
         try:
             record["categories"] = [str(c.label) for c in shape.chart.plots[0].categories]
         except (AttributeError,ValueError,IndexError):
@@ -174,8 +182,13 @@ def chart_data(item):
     return data
 
 
+CHART_TYPES={"column":XL_CHART_TYPE.COLUMN_CLUSTERED,"line":XL_CHART_TYPE.LINE_MARKERS,
+             "bar":XL_CHART_TYPE.BAR_CLUSTERED,"plain_line":XL_CHART_TYPE.LINE,
+             "stacked_column":XL_CHART_TYPE.COLUMN_STACKED,"stacked_bar":XL_CHART_TYPE.BAR_STACKED}
+
+
 def chart_fields(shape):
-    styles = {XL_CHART_TYPE.COLUMN_CLUSTERED:"column", XL_CHART_TYPE.LINE_MARKERS:"line"}
+    styles = {code:name for name,code in CHART_TYPES.items()}
     chart = shape.chart
     if len(chart.plots)!=1 or chart.chart_type not in styles:
         raise ValueError("Transfer complex charts with their original relationships")
@@ -189,6 +202,18 @@ def chart_fields(shape):
               "categories":[str(c.label) for c in categories],"series":series}
     if chart.value_axis.has_title:
         fields["axis"]=chart.value_axis.axis_title.text_frame.text
+    if chart.category_axis.has_title:
+        fields["x_axis"]=chart.category_axis.axis_title.text_frame.text
+    if chart.has_title and chart.chart_title.has_text_frame:
+        fields["title"]=chart.chart_title.text_frame.text
+    fields["legend"]=bool(chart.has_legend)
+    for name in ("minimum_scale","maximum_scale","major_unit"):
+        value=getattr(chart.value_axis,name)
+        if value is not None:
+            fields[name]=value
+    labels=chart.value_axis.tick_labels
+    if not labels.number_format_is_linked and labels.number_format:
+        fields["axis_number_format"]=labels.number_format
     return fields
 
 
@@ -292,9 +317,19 @@ def add_object(slide, deck, item, source, root):
         return shape
     if kind == "chart":
         data = chart_data(item)
-        kind_id = {"column": XL_CHART_TYPE.COLUMN_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS}
-        shape = slide.shapes.add_chart(kind_id[item["style"]], *bounds, data)
-        shape.chart.has_legend = len(item["series"]) > 1
+        shape = slide.shapes.add_chart(CHART_TYPES[item["style"]], *bounds, data)
+        shape.chart.has_legend = item.get("legend",len(item["series"])>1)
+        if item.get("title"):
+            shape.chart.has_title=True
+            shape.chart.chart_title.text_frame.text=item["title"]
+        if item.get("x_axis"):
+            shape.chart.category_axis.has_title=True
+            shape.chart.category_axis.axis_title.text_frame.text=item["x_axis"]
+        for name in ("minimum_scale","maximum_scale","major_unit"):
+            if name in item:
+                setattr(shape.chart.value_axis,name,item[name])
+        if "axis_number_format" in item:
+            shape.chart.value_axis.tick_labels.number_format=item["axis_number_format"]
         if item.get("axis"):
             shape.chart.value_axis.has_title = True
             shape.chart.value_axis.axis_title.text_frame.text = item["axis"]
@@ -340,7 +375,7 @@ def transfer_audit(source,output,links,plan):
             original=inventory[key]
             fields=[]
             if j==0 and direct and (item.get("kind")=="picture" or item.get("_imported")):
-                fields=[k for k in ("text","chart","categories","table","image_sha256") if k in original]
+                fields=[k for k in ("text","chart","categories","chart_type","chart_options","table","image_sha256") if k in original]
                 if not fields or any(original[k]!=target.get(k) for k in fields):
                     raise ValueError(f"Native object {key} changed at page {page}, id {shape_id}")
             mapped[key].append({"page":page,"id":shape_id,"exact_fields":fields,
@@ -396,9 +431,75 @@ def check_page(page,slide,old,deck):
             "check_in_pdf":{"required":yes,"forbidden":no}}
 
 
+def check_claims(page,slide,evidence):
+    """Connect a required literal in the paper to the actual editable text it supports."""
+    trace=[]
+    n=slide["page"]
+    for rule in page.get("claim_checks",[]):
+        ref=rule["ref"]
+        hits=[e for e in evidence if e["slide"]==n and e["status"]=="literal_match" and
+              all(e["source"].get(k)==v for k,v in ref.items())]
+        if not ref.get("quote") or not ref.get("paper") or not ref.get("page") or not hits:
+            raise ValueError(f"Slide {n} requires a literal paper citation on the same page")
+        literal=rule["literal"]
+        if not literal_hits(ref["quote"],literal):
+            raise ValueError(f"Slide {n} number or wording differs from its citation")
+        matches=[]
+        for obj in slide["objects"]:
+            if "id" in rule and obj["id"]!=rule["id"]:
+                continue
+            if "slot" in rule and obj.get("idx")!=rule["slot"]:
+                continue
+            text=[obj.get("text","")]+[cell for row in obj.get("table",[]) for cell in row]
+            if any(literal_hits(s,literal) for s in text):
+                matches.append(obj)
+        if len(matches)!=1 or not matches[0].get("box"):
+            raise ValueError(f"Slide {n} needs one editable text or table target for {literal!r}, found {len(matches)}")
+        if rule.get("in_notes") and not literal_hits(slide["notes"],literal):
+            raise ValueError(f"Slide {n} needs the supported literal in the speaker notes")
+        hit=hits[0]
+        trace.append(dict(page=n,shape_id=matches[0]["id"],box=matches[0]["box"],literal=literal,
+                          paper=ref["paper"],source_page=ref["page"],source_sha256=hit["sha256"],
+                          block=hit["block"],bbox_pt=hit["bbox_pt"],quote=ref["quote"],
+                          in_notes=bool(rule.get("in_notes"))))
+    return trace
+
+
+def dependencies(plan):
+    for field in ("source","template"):
+        if plan.get(field):
+            yield field,plan,field
+    for key in plan.get("papers",{}):
+        yield "papers/"+key,plan["papers"],key
+    for key,spec in plan.get("tables",{}).items():
+        yield "tables/"+key,spec,"file"
+    for p,page in enumerate(plan["pages"],1):
+        for j,obj in enumerate(page["objects"],1):
+            if obj.get("file"):
+                yield f"page{p}/object{j}",obj,"file"
+
+
+def rebase(plan,origin,destination):
+    """Keep a rerunnable plan beside the deck, with paths relative to that copy."""
+    result=deepcopy(plan)
+    hashes={}
+    for label,owner,field in dependencies(result):
+        path=(origin/owner[field]).resolve()
+        hashes[label]=digest(path.read_bytes())
+        try:
+            owner[field]=Path(os.path.relpath(path,destination.resolve())).as_posix()
+        except ValueError:
+            owner[field]=path.as_posix()
+    if "input_sha256" in plan and hashes!=plan["input_sha256"]:
+        raise ValueError("A reviewed input changed. Recheck the original paper, source, table and template before rebuilding.")
+    result["input_sha256"]=hashes
+    return result
+
+
 def build(plan_path, out):
     root = plan_path.parent
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    replay=rebase(plan,root,out)
     pages = plan["pages"]
     if not pages or len(pages) != plan["count"]:
         raise ValueError("Planned page count differs from workorder")
@@ -463,13 +564,13 @@ def build(plan_path, out):
                     raise ValueError(f"Slide {i+1}: repeated assignment to slot {item['slot']}")
                 used_slots.add(item["slot"])
             cell_ref=None
-            if "cells" in item:
-                item,cell_ref=bind_cells(item,tables)
             if item.get("kind")=="native":
                 if edit:
                     raise ValueError("Use native transfer in target-template mode")
                 item=import_object(item,source)
                 item["_imported"]=True
+            if "cells" in item:
+                item,cell_ref=bind_cells(item,tables)
             if item.get("kind")=="paper_figure":
                 key=item["paper"]
                 clip={"paper":key,"page":item["page"],"crop_pt":item["crop_pt"],"dpi":item.get("dpi",240)}
@@ -522,6 +623,9 @@ def build(plan_path, out):
             raise ValueError(f"Check speaker notes on slide {slide['page']}")
         old=baseline["slides"][slide["page"]-1] if edit else None
         constraints.append(check_page(page,slide,old,deck))
+    proof=[entry for page,slide in zip(pages,reopened["slides"]) for entry in check_claims(page,slide,evidence)]
+    if proof:
+        save_json(out/"claim-trace.json",proof)
     save_json(out/"page-checks.json",constraints)
     if edit:
         save_json(out/"changes.json",change_log(baseline,reopened,records))
@@ -620,6 +724,7 @@ def build(plan_path, out):
               "pages":[{"page":i+1,"matches":expected[i]==s["parts"],**s["parts"]}
                        for i,s in enumerate(reopened["slides"])]})
     ledger = {"case_id": plan["case_id"], "pages": records, "audience": plan["audience"],
+              "claim_trace":proof,
               "seconds": plan["seconds"], "python_pptx": pptx.__version__,
               "template_sha256": digest(template.read_bytes()), "base": "source" if edit else "template",
               "source_sha256": digest(source_path.read_bytes()) if source_path else None,
@@ -633,7 +738,7 @@ def build(plan_path, out):
                         str(rec["uncertainty"]),""]
         elapsed=end
     (out/"speaker-notes.md").write_text("\n".join(notes_lines),encoding="utf-8")
-    save_json(out/"slide-plan.json",plan)
+    save_json(out/"slide-plan.json",replay)
     save_json(out / "objects.json", reopened)
     print("Reopened", len(pages), "slides with speaker notes")
 

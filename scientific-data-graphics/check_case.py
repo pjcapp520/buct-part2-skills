@@ -203,11 +203,54 @@ def check(case, out, result=None):
     print("Checked case_id, fields and supported constraints:", list(required), "Review remaining rules separately.")
 
 
-def finalize(case, out, draft):
+def bind_saved(result,bindings,fill=False):
+    """Read typed facts from an actual JSON artifact. Never infer which fact the case asks for."""
+    if not bindings:
+        return
+    specs=read_json(bindings)
+    if not isinstance(specs,list) or not specs:
+        raise ValueError("Provide a nonempty array of source-to-result mappings")
+    seen=set()
+    files={}
+    def at(obj,trail):
+        for key in trail:
+            if isinstance(obj,dict) and isinstance(key,str) and key in obj:
+                obj=obj[key]
+            elif isinstance(obj,list) and type(key)==int and 0<=key<len(obj):
+                obj=obj[key]
+            else:
+                raise ValueError(f"Missing key or index {key!r} in {trail!r}")
+        return obj
+    for spec in specs:
+        path=(bindings.parent/spec["file"]).resolve()
+        if path.suffix.lower()!=".json" or path==bindings.resolve():
+            raise ValueError("Bind from a separate JSON artifact")
+        if path not in files:
+            files[path]=read_json(path)
+        src,dest=spec["source"],spec["target"]
+        if (not isinstance(src,list) or not isinstance(dest,list) or not dest or dest[0]=="case_id"
+                or not isinstance(dest[-1],str) or any(type(x) not in (str,int) for x in dest)):
+            raise ValueError("Give arrays of actual source keys and destination keys, ending at a named result field")
+        if any(tuple(dest[:len(used)])==used or used[:len(dest)]==tuple(dest) for used in seen):
+            raise ValueError(f"Duplicate or overlapping result mapping {dest}")
+        seen.add(tuple(dest))
+        value=at(files[path],src)
+        node=at(result,dest[:-1])
+        if not isinstance(node,dict):
+            raise ValueError(f"Prepare the parent object for {dest} first")
+        if fill:
+            node.setdefault(dest[-1],value)
+        if dest[-1] not in node or json.dumps(node[dest[-1]],sort_keys=True)!=json.dumps(value,sort_keys=True):
+            raise ValueError(f"Result {dest} disagrees with {path.name} at {src}")
+    print("Reconciled",len(specs),"declared result values against",len(files),"saved files")
+
+
+def finalize(case, out, draft, bindings=None):
     result=read_json(draft)
     if not isinstance(result,dict) or not case.get("output_contract"):
         raise ValueError("Provide a JSON object and read the original output_contract first")
     result.setdefault("case_id",case["case_id"])
+    bind_saved(result,bindings,fill=True)
     for key,spec in fields(case["output_contract"]).items():
         if (isinstance(spec,dict) and spec.get("type")=="path" and
                 isinstance(spec.get("value"),str) and (out/spec["value"]).is_file()):
@@ -218,6 +261,7 @@ def finalize(case, out, draft):
         json.dump(result,stream,ensure_ascii=False,indent=2,allow_nan=False)
     Path(stream.name).replace(out/"result.json")
     check(case,out)
+    bind_saved(read_json(out/"result.json"),bindings)
 
 
 def checklist(spec, field, required):
@@ -291,8 +335,15 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path, nargs="?")
     parser.add_argument("--finalize",type=Path,metavar="DRAFT")
     parser.add_argument("--plan",type=Path,metavar="CHECKLIST")
+    parser.add_argument("--bindings",type=Path,metavar="MAP")
     args = parser.parse_args()
     data = read_json(args.case)
+    if args.bindings and (not args.out or args.plan):
+        parser.error("Use --bindings with a result directory")
+    if args.bindings:
+        target=(args.out/"result.json").resolve()
+        if any((args.bindings.parent/item["file"]).resolve()==target for item in read_json(args.bindings)):
+            parser.error("Use independent source artifacts, not the result being validated")
     if args.plan:
         if args.finalize or args.out:
             parser.error("Use --plan before creating outputs, with no output directory")
@@ -300,8 +351,9 @@ if __name__ == "__main__":
     elif args.finalize:
         if not args.out:
             parser.error("Provide an output directory before --finalize")
-        finalize(data,args.out,args.finalize)
+        finalize(data,args.out,args.finalize,args.bindings)
     elif args.out:
         check(data, args.out)
+        bind_saved(read_json(args.out/"result.json"),args.bindings)
     else:
         inspect(args.case, data)

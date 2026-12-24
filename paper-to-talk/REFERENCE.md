@@ -1,3 +1,35 @@
+# 让每一页都有可指认的证据
+
+## 从原文字面值追到实际投影
+
+    python "$S/paper.py" --find paper-index.json "5 mg"
+
+先检查候选的页号、块号、文字和上下文。命令最多展示前 20 个位置，并不能理解科学含义。将可唯一定位的引用写入该页的 evidence。需要原样显示的重要短语可另加 claim_checks，例子如下。
+
+    "evidence":[{"paper":"main","page":2,"quote":"Dose was 5 mg"}],
+    "claim_checks":[{"ref":{"paper":"main","page":2,"quote":"Dose was 5 mg"},"literal":"5 mg","slot":0}]
+
+引用必须在同页绑定。literal 同时出现于原文引用和一个可编辑文本对象或独立表格单元格中。可用 slot 指定实际占位符或用 id 指定保存后的形状，in_notes=true 可要求备注也保留该原话。打开 claim-trace.json 检查来源摘要、物理页、块和目标框，核对 render-checks.json 里的 claims。导出后只在绑定框内复查字面值。转述、跨单元格数字、图中标注或转曲文本需保留真实依据并直接检查。显示名和单位不同的图表按原始 CSV 绑定，不强行改写原句。
+
+## 可复跑的编辑与迁移计划
+
+slide-plan.json 相对它所在的成品目录重新定位 source、template、papers、tables 和外部图片。保留原有相对目录树，用 python "$S/deck.py" build talk/slide-plan.json rebuilt 重跑。计划记录 input_sha256，原材料变化将停止重跑。确认新版来源后从原始计划重建，避免将旧证据贴到新版演示稿。
+
+跨模板时，可让原生对象同时接受 CSV 校验。表头要与原始表格或图表的系列名逐字一致。下面示意把旧稿第 2 页的形状 4 绑定到 tables.log，并按目标占位框重建。
+
+    {"kind":"native","from_page":2,"from_id":4,"slot":1,
+     "cells":{"source":"log","records":[1,2],"columns":["Batch","Reading"]}}
+
+脚本先读取实际类型及内容，再逐项比对 CSV。若工单要求纠错，原稿与 CSV 冲突时改用有旧值和来源约束的定向修改，不能声称是无损迁移。chart_options 记录可读的坐标轴标题、图例和显式范围。支持单一绘图区的簇状或堆积柱条图及折线图。组合图、带复杂标签的图、合并表格、裁切图片和外部关系均须单独处理。核对映射、备注、图例顺序、数据标签、轴范围、原始工作簿和导出件。
+
+## 让结果字段直接对应成品
+
+工单需要从其他 JSON 复制数值或数组时，可为 check_case.py 的 --finalize 和复查命令都追加 --bindings map.json。先用原始工单确定字段含义。映射文件是一个数组，每条给出相对这个文件的来源路径、来源键路径、结果键路径。数组下标从零开始。例如下面把统计文件中的总条数写入草稿已有的 summary 对象。
+
+    [{"file":"analysis.json","source":["records"],"target":["summary","n"]}]
+
+这是接口示例。按实际文件替换，草稿要包含父对象和其余必需字段。值以文件中的 JSON 类型为准。程序拒绝冲突、重复映射或用 result.json 自证，未通过检查时保留旧结果。重新生成上游文件后，应重新执行复查。结论、状态、解释和不确定性只能按实际完成情况填写。工单要求舍入或另作推导的值请显式计算并记录精度，不做直接映射。
+
 ## 逐页核对引文里的数值与上下文
 
 页级 evidence 可使用 {"paper":"main","page":3,"block":2,"quote":"Mass decreased by 5 mg"}。page 从 1 开始计物理页，block 取 paper-index.json 中的实际编号。require_quotes 仅列本页必须找到的引文。短句多次出现时补充相邻文字，不能直接取第一项。

@@ -1,5 +1,30 @@
 # 让换图后的角色、方向和节点数量保持一致
 
+## 同一类图稿只写一次选择规则
+
+以两张都有横线的 SVG 为例。每条目标线是带唯一 id 和 class="guide" 的 line 元素，第一张有两条，第二张有一条。确认该类有固定含义后，用这个最小计划。
+
+    {"roles":{"guide":{"style":{"stroke":"#36425a","stroke-width":2}}},
+     "selectors":{"edges":{"attribute":"class","tag":"line","value":"guide","role":"guide"}},
+     "panels":[{"file":"a.svg","output":"left.svg","counts":{"edges":2}},
+               {"file":"b.svg","output":"right.svg","counts":{"edges":1}}]}
+
+运行 python "$S/series.py" plan.json run。检查 asset-map.json 中 matched_selectors 的逐图 ID 和数量、preview_sha256 与实际图。可按元素类型及 class 单词、id 或 data-* 字面值选择。排除 defs 等定义区，目标要有唯一 ID，每图每条规则都声明数量，可为零。同一节点不能重复绑定。非语义类名改用手工 bindings。内嵌 CSS 先执行 python "$S/series.py" inline source.svg copy.svg inventory.json，核实展开后标签和像素。
+
+素材替换时用 stage 代替 role，并用 stages 指向有 asset 的角色。每个无文字独立 g 提供 data-box 或在该图 boxes 中以 id 指定 [x,y,w,h]，坐标使用组内单位。pack_assets=true 时随 series.json 带上 assets 文件夹。后续计划只填 series_file 和新 panels 及核实的 counts，必要时再次打包。保留保护区域、方向和每图例外。出现冲突先查看原图和术语表，不能自动删减多余节点。
+
+## 文件改名和回查
+
+工作目录中准备 files.json，每条 from 相对清单，to 相对输出目录。下面仅示范文件映射。
+
+    [{"from":"run/report.md","to":"analysis/report.md"}]
+
+在 SKILL.md 的最后两条命令上都加 --artifacts files.json。带 --finalize 时先检查来源和目标再逐个复制，复查时只读。工具核对扩展名、文件结构及 SHA-256。重复运行会保留相同文件，遇到旧版本冲突则停止。不要指定 result.json 或越界路径。若改变相对位置，先修正 HTML、脚本和配置中的相对引用，保持预览及依赖的目录关系。对不需改名的文件也可自行复制。映射保留在工作区。
+
+## 换数据时
+
+Python 3.10+。每次在新工作目录中用真实列名、对象和路径重建配置。保存输入摘要、实际调用命令和运行版本。先用下方合成例子在空目录检查环境，再改一个条件验证错误能否定位。仅在任务要求时随结果交重跑所需代码。不得打包来源无关的材料、正式样例答案或自报平台评测成绩。
+
 ## 一次确认，跨图复用
 
 在现有计划中使用 pack_assets=true 和经确认的 stages，例如 {"in":"lead","out":"finish"}。面板中若已有 data-step 内容且值与 stages 一致，可用下面的计划片段。普通图仍按 id 手工绑定。元素缺少 id 时先 inspect 生成工作副本。只有图标替换才需额外提供本地坐标的 box 或 data-box。

@@ -1,5 +1,33 @@
 # 把原稿对象、目标版式和来源同时对应起来
 
+## 精简计划与可复跑编辑
+
+brief.py 接收完整工单字段和精简页面。以练习模板 theme.pptx 为例，用 python -c "from pptx import Presentation; Presentation().save('theme.pptx')" 创建空模板。下面为自建练习材料，例中记录 A 的第 1 行只给出了一个读数。将计划存为 brief.json 并执行 python "$S/brief.py" brief.json talk。
+
+    {"case_id":"demo","audience":"组会","count":1,"seconds":20,"template":"theme.pptx",
+     "pages":[{"layout":0,"title":"本次读数为 3 mV","body":"单次测量，不估计重复性",
+     "claim":"记录 A 只提供了一个观测","seconds":20,"evidence":["记录 A 第 1 行，3 mV"],
+     "change":"转写读数，补充样本限制","uncertainty":"无重复测量",
+     "notes":"请看读数单位。只有一次观测，无法判断稳定性。下一步需核实是否存在重复记录。"}]}
+
+1. title 和 body 仅匹配唯一标题和正文或副标题占位符。layout 可用真实版式名或从零起的编号。没有唯一匹配时换用 objects 和数值 slot。共享母版、版式、字体与禁放区可放到 defaults。--plan-only 只展开计划，在 review-targets.json 检查每页的时段、目标和锁定对象。通过后执行 python "$S/deck.py" build talk/reviewed-plan.json built 并渲染 built。直接生成则渲染 talk。
+2. 实际论文优先用 papers 登记路径，页级 cite 数组可写 {"paper":"main","page":2,"quote":"单位及上下文原句","literal":"单位","slot":"title"}。物理页码从 1 开始，quote 应能在单块中唯一命中。literal 是同时出现在原文及指定可编辑对象的短语，按需添加。转述不强求字面相同，直接检查图表、条件和上下文。
+3. 基于练习成品修改时指定 mode=in_place、source=talk/presentation.pptx。保留 count、audience、seconds、case_id 和 pages，页中沿用经核实的 claim、evidence、uncertainty、change 和 seconds，去掉 title、body。写 "replace":[{"old":"本次读数","new":"记录 A 的读数"}]。可加 id 及从零起的 row、col 区分单元格。对原文同时匹配，重叠或多义时停止。省略 notes 沿用非空原备注。若工单要求同步改备注，须显式写出完整新备注。
+4. 迁移练习成品时用 mode=transfer，填 source 和实际新 template。按目标版式设置 layout，以 "take":[{"id":2,"slot":"title"},{"id":3,"slot":"body"}] 取代 title、body。核实来源 ID 后再使用。page 默认同页，可设置来源页码。无对应槽位时改用 box 四个页面比例。按计划重写 notes，逐页检查 source-coverage.json 和 template-checks.json。复杂图、裁切图、组合对象、公式及合并表格需原生专项处理。工具不将其悄悄截图替代。
+5. 所有路径相对计划。结果包含 presentation.pptx、content-map.json、speaker-notes.md、evidence.json 和 reviewed-plan.json 等。按工单筛选文件，预览要用实际导出的 PDF 及逐页 PNG。检查大字标题中的科学结论是否带对单位和适用条件。PowerPoint 与 LibreOffice 的排版可能不同，以实际交付渲染器复核。
+
+## 文件改名和回查
+
+工作目录中准备 files.json，每条 from 相对清单，to 相对输出目录。下面仅示范文件映射。
+
+    [{"from":"run/report.md","to":"analysis/report.md"}]
+
+在 SKILL.md 的最后两条命令上都加 --artifacts files.json。带 --finalize 时先检查来源和目标再逐个复制，复查时只读。工具核对扩展名、文件结构及 SHA-256。重复运行会保留相同文件，遇到旧版本冲突则停止。不要指定 result.json 或越界路径。若改变相对位置，先修正 HTML、脚本和配置中的相对引用，保持预览及依赖的目录关系。对不需改名的文件也可自行复制。映射保留在工作区。
+
+## 换数据时
+
+Python 3.10+。每次在新工作目录中用真实列名、对象和路径重建配置。保存输入摘要、实际调用命令和运行版本。先用下方合成例子在空目录检查环境，再改一个条件验证错误能否定位。仅在任务要求时随结果交重跑所需代码。不得打包来源无关的材料、正式样例答案或自报平台评测成绩。
+
 ## 从原文字面值追到实际投影
 
     python "$S/paper.py" --find paper-index.json "5 mg"

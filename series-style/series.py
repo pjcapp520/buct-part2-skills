@@ -430,6 +430,63 @@ def flow_check(root,panel):
     return evidence
 
 
+def bind_selectors(root, panel, selectors):
+    """Match stable semantic annotations, not colors or visual guesses."""
+    if not selectors:
+        return []
+    if not isinstance(selectors,dict) or set(panel.get("counts",{}))!=set(selectors):
+        raise ValueError("For every selector supply an expected count, including absent roles")
+    if panel.get("stage_attribute"):
+        raise ValueError("Use selectors or stage_attribute, not both")
+    nodes=[]
+    def visible(e):
+        if e.tag in {SVG+t for t in ("defs","marker","clipPath","mask","pattern","symbol")}:
+            return
+        if e is not root:
+            nodes.append(e)
+        for child in e:
+            visible(child)
+    visible(root)
+    bindings=panel.setdefault("bindings",[])
+    assigned={b["id"] for b in bindings}
+    matched=[]
+    for name,s in selectors.items():
+        attr=s["attribute"]
+        if not (attr in ("class","id") or re.fullmatch(r"data-[a-zA-Z0-9_-]+",attr)):
+            raise ValueError("Use an approved class, ID or data attribute")
+        if len({"role","stage"}&set(s))!=1 or not s.get("value") or not s.get("tag"):
+            raise ValueError("Selector needs a tag, literal value and exactly one role or stage")
+        ids=[]
+        for e in nodes:
+            value=e.get(attr,"")
+            matches=s["value"] in value.split() if attr=="class" else s["value"]==value
+            if not matches or e.tag!=SVG+s["tag"]:
+                continue
+            key=e.get("id")
+            if not key or key in assigned:
+                raise ValueError(f"Missing or double-bound ID in selector {name}. Inspect a named working copy.")
+            item={k:s[k] for k in ("role","stage") if k in s}
+            item["id"]=key
+            if key in panel.get("boxes",{}):
+                item["box"]=panel["boxes"][key]
+            elif e.get("data-box"):
+                item["box"]=[float(v) for v in re.split(r"[\s,]+",e.get("data-box").strip())]
+            if "box" in item:
+                box=item["box"]
+                if len(box)!=4 or not all(map(math.isfinite,box)) or min(box[2:])<=0:
+                    raise ValueError(f"Check asset bounds for {key}")
+            assigned.add(key)
+            ids.append(key)
+            bindings.append(item)
+        wanted=panel["counts"][name]
+        if type(wanted)!=int or len(ids)!=wanted:
+            raise ValueError(f"Selector {name} in {panel['file']} matched {ids}, expected {wanted}")
+        matched.append({"selector":name,"ids":ids,"count":len(ids)})
+    if set(panel.get("boxes",{}))-{k for r in matched for k in r["ids"]}:
+        raise ValueError("Review unmatched boxes")
+    return matched
+
+
 def build(plan, out):
     spec = json.loads(plan.read_text(encoding="utf-8-sig"))
     base = plan.parent
@@ -445,11 +502,12 @@ def build(plan, out):
                 terms[key]={k:row[k] for k in ("original","replacement")}
     asset_base=base
     if "series_file" in spec:
-        if set(spec)&{"roles","roles_file","stages"}:
+        if set(spec)&{"roles","roles_file","stages","selectors"}:
             raise ValueError("Do not override approved series definitions")
         file=base/spec["series_file"]
         bundle=json.loads(file.read_text(encoding="utf-8-sig"))
         spec["roles"],spec["stages"]=bundle["roles"],bundle["stages"]
+        spec["selectors"]=bundle.get("selectors",{})
         asset_base=file.parent
     if spec.get("roles_file"):
         if "roles" in spec:
@@ -491,6 +549,7 @@ def build(plan, out):
         written.add(name)
         tree = read_svg(source)
         root = tree.getroot()
+        selected=bind_selectors(root,panel,spec.get("selectors"))
         plan_stages(root,panel,stages)
         flow=flow_check(root,panel)
         binding = []
@@ -583,7 +642,8 @@ def build(plan, out):
         records.append({"panel":name,"source":panel["file"],"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
                         "protected_nodes":protected,"protected_pixels":checked,"viewBox":root.get("viewBox"),"color_samples":swatches,
                         "renderer":engine,"original_text":before,"output_text":after,"bindings":binding,
-                        "verified_inheritance":inheritance,"verified_flow":flow,
+                        "verified_inheritance":inheritance,"verified_flow":flow,"matched_selectors":selected,
+                        "preview_sha256":hashlib.sha256(target.with_suffix(".png").read_bytes()).hexdigest(),
                         "role_counts":dict(usage),"stage_counts":dict(counts), "geometry_sha256":fingerprint,
                         "excluded_icon_interiors":sorted(replaced), "output_sha256":hashlib.sha256(target.read_bytes()).hexdigest()})
     if used_terms!=set(terms):
@@ -601,14 +661,14 @@ def build(plan, out):
         if rule.get("asset_required") and any(not m["asset_sha256"] for m in matches):
             raise ValueError(f"Original asset required for {key}")
         coverage.append({"stage":key,"instances":len(matches),"panels":panels,"role":stages[key]})
-    result = {"roles":spec["roles"], "panels":records,"terms_applied":len(used_terms),
+    result = {"roles":spec["roles"], "panels":records,"terms_applied":len(used_terms),"selectors":spec.get("selectors",{}),
               "checked_stages":coverage,
               "stages":stages,"stage_instances":instances,"unused_stages":sorted(set(stages)-used_stages),
               "role_counts":dict(sum((Counter(r["role_counts"]) for r in records),Counter()))}
     (out/"asset-map.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
     (out/"style.json").write_text(json.dumps(spec["roles"],ensure_ascii=False,indent=2),encoding="utf-8")
     if spec.get("pack_assets") or not any("asset" in r for r in spec["roles"].values()):
-        (out/"series.json").write_text(json.dumps(dict(roles=spec["roles"],stages=stages),
+        (out/"series.json").write_text(json.dumps(dict(roles=spec["roles"],stages=stages,selectors=spec.get("selectors",{})),
             ensure_ascii=False,indent=2),encoding="utf-8")
     print("Rendered panels",list(sorted(written)))
 

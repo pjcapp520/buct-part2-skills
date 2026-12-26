@@ -1,5 +1,31 @@
 # 按比较目的选择主图和数据证据
 
+## 一个计划生成多指标表
+
+把示例存为 plan.json，数据路径相对计划。使用 Python、pandas、NumPy、SciPy，制图另需 Matplotlib、Pillow、覆盖标签字符的字体。CSV 有表头 id,arm,m,v，练习行可用 01,A,5,4 与 02,B,7,3。执行 python "$S/study.py" plan.json run。均值按可用记录计算，每组只有一行时不估计样本标准差。
+
+    {"file":"data.csv","numeric":["m","v"],"group":"arm","unit_id":"id",
+     "order":["A","B"],"units":{"m":"mg","v":"mL"},"plot_distributions":true,
+     "pack_code":true}
+
+- 只选择部分结局用 outcomes 数组。无分组时去掉 group、order。按字典给 missing_by_column、labels、font 和 width_mm。SQLite 填 file、明确列名并稳定排序的 sql 及可选 params，先检查 schema.json。可设 expected_rows 检验行数。记录号是读取或查询次序，从 1 开始。相同记录保留供核实，多表连接另用 source.py 或按工单执行受约束的查询。
+- summary.csv 按组及指标给出可用数、缺失数、均值、样本标准差、四分位数和范围，另列所有结局共同完整的样本量及均值。按任务选口径，complete_case=true 才切换到共同完整行。缺失组别单列计数。membership.csv 逐条写纳入或排除原因，study.json 和 report.md 供追溯。偏差方向不能从缺失比例单独推断。
+- 仅在设计明确独立、单位 ID 完整且唯一、全组间均值比较确属目标时加 "design":"independent","welch":true。每对按 order 前者减后者，输出 comparison 减 reference 的效应、标准误、自由度及逐项 95% 区间。在全部预定的指标和组对内做 Holm 校正，常量和不足两例只作描述。核查分布、极端值、效应量级和独立性。不适用于配对、复杂抽样和重复测量。
+- plot_distributions 开启时按原量纲生成 PNG、PDF 和 SVG。点只在分组方向抖动，空心圆标中位数，横条是四分位距。每图至多四个指标和八组。coordinates.csv 对应原记录号。检查图注、字体、单位、分面尺度及 PDF 实际观感。若任务需要其他图形，选用相应入口或按字典自写代码。
+- pack_code 开启时从 run/code 复跑。把同名输入副本放到重跑目录，与代码并列，执行 python study.py plan.json fresh。核对 verified.json 的表格、数据及坐标摘要，另查导出件。输入、顺序或精度变化时查找首处差异。正式复跑包不含输入副本。environment.txt 是运行记录，依赖按当前环境安装。
+
+## 文件改名和回查
+
+工作目录中准备 files.json，每条 from 相对清单，to 相对输出目录。下面仅示范文件映射。
+
+    [{"from":"run/report.md","to":"analysis/report.md"}]
+
+在 SKILL.md 的最后两条命令上都加 --artifacts files.json。带 --finalize 时先检查来源和目标再逐个复制，复查时只读。工具核对扩展名、文件结构及 SHA-256。重复运行会保留相同文件，遇到旧版本冲突则停止。不要指定 result.json 或越界路径。若改变相对位置，先修正 HTML、脚本和配置中的相对引用，保持预览及依赖的目录关系。对不需改名的文件也可自行复制。映射保留在工作区。
+
+## 换数据时
+
+Python 3.10+。每次在新工作目录中用真实列名、对象和路径重建配置。保存输入摘要、实际调用命令和运行版本。先用下方合成例子在空目录检查环境，再改一个条件验证错误能否定位。仅在任务要求时随结果交重跑所需代码。不得打包来源无关的材料、正式样例答案或自报平台评测成绩。
+
 ## 从快照或数据库开始
 
 先核对字典、出处、版本、记录粒度与列顺序。用下面的命令列出 SQLite 表的字段、主键位置和行数。随后在配置中填写只读 sql 及 params，并保留确定性排序。若两份材料实际表示同一批记录，用 source.py 的双源比较检查差异。不得直接拼接或为得到预想行数删除重复行。

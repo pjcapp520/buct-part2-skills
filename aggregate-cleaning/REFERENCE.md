@@ -1,5 +1,26 @@
 # 先确定编码问题能否按字典修复
 
+## 汇总表的复合记数法
+
+只在字典采用乘十幂写法时启用 scientific_product。按实际规则声明 embedded_unit、thousands 和 decimal，不要猜测逗号的含义。对一行键为 A、读数为 2.5×10³ µg 的两列表 id,x，下面的 rules.json 可用于练习。目标结果为 2.5 mg。原串和换算状态同时保留。
+
+    {"keys":["id"],"fields":{"x":{"target":"mg","units":{"µg":["0.001",0]},
+     "embedded_unit":true,"scientific_product":true,"thousands":",","missing":{"ND":"unobserved"}}}}
+
+识别带明确尾数、乘号、10 和指数的字面值。仅有上标、单位冲突及分组错误的读数交给人工复核。比较限值保留方向和换算后的界限，不能当成点值。qc.json 中 metric_balance 以裁定前的原表为准，按列、指标和单位记录 total、numeric、without_value、空值来源及键异常记录号。裁定后从 resolved.csv 或 delivery.csv 另数，注明分母变化。修复码表和单元格裁定的适用条件见后文。
+
+## 文件改名和回查
+
+工作目录中准备 files.json，每条 from 相对清单，to 相对输出目录。下面仅示范文件映射。
+
+    [{"from":"run/report.md","to":"analysis/report.md"}]
+
+在 SKILL.md 的最后两条命令上都加 --artifacts files.json。带 --finalize 时先检查来源和目标再逐个复制，复查时只读。工具核对扩展名、文件结构及 SHA-256。重复运行会保留相同文件，遇到旧版本冲突则停止。不要指定 result.json 或越界路径。若改变相对位置，先修正 HTML、脚本和配置中的相对引用，保持预览及依赖的目录关系。对不需改名的文件也可自行复制。映射保留在工作区。
+
+## 换数据时
+
+Python 3.10+。每次在新工作目录中用真实列名、对象和路径重建配置。保存输入摘要、实际调用命令和运行版本。先用下方合成例子在空目录检查环境，再改一个条件验证错误能否定位。仅在任务要求时随结果交重跑所需代码。不得打包来源无关的材料、正式样例答案或自报平台评测成绩。
+
 ## 字段级存储修复与指定格式
 
 输入保留原字面值。以长表中的 reading 为例，下面是可加入 rules.json 的字段片段。basis 替换为真实的规则出处，缺乏依据时移除映射。

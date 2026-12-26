@@ -21,6 +21,17 @@ def numeric_text(raw):
                    for ch in raw.strip()).replace("−","-")
 
 
+def scientific(value, rule):
+    """Only explicit mantissa × 10^exponent notation. Never fold free superscripts."""
+    if not rule.get("scientific_product"):
+        return value
+    m=re.fullmatch(r"([+-]?[0-9.,' \u202f\u00a0]+?)\s*[×x·]\s*10\s*(?:\^\s*([+-]?[0-9]+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))",value)
+    if not m:
+        return value
+    exp=m[2] or m[3].translate(str.maketrans("⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹","+-0123456789"))
+    return m[1].strip()+"e"+exp
+
+
 def split_measurement(raw, declared, rule):
     value=numeric_text(raw)
     if value in rule.get("missing",{"":"missing"}) or not rule.get("embedded_unit"):
@@ -31,7 +42,8 @@ def split_measurement(raw, declared, rule):
         if len(value)<=len(suffix) or text(value[-len(suffix):])!=suffix:
             continue
         part=value[:-len(suffix)].strip()
-        if not re.fullmatch(r"(?:<=|>=|[<>≤≥])?\s*[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?",part):
+        probe=scientific(re.sub(r"^(?:<=|>=|[<>≤≥])\s*","",part),rule)
+        if not re.fullmatch(r"[+-]?[0-9.,' \u202f\u00a0]+(?:[eE][+-]?[0-9]+)?",probe):
             continue
         if declared and declared!=suffix:
             return part,declared,suffix,"unit_conflict"
@@ -46,17 +58,20 @@ def measure(raw, unit, rule):
         return "", statuses[value]
     if value.startswith(("<", ">", "≤", "≥")):
         return "", "censored"
+    value=scientific(value,rule)
     if "thousands" in rule:
         sep=rule["thousands"]
         dec=rule.get("decimal",".")
         if sep not in (",","."," ","\u202f","\u00a0","'") or dec not in (",",".") or sep==dec:
             raise ValueError("Check dictionary decimal point and thousands separator")
         if sep in value:
-            expr=r"[+-]?[0-9]{1,3}(?:"+re.escape(sep)+r"[0-9]{3})+(?:"+re.escape(dec)+r"[0-9]+)?"
+            expr=r"[+-]?[0-9]{1,3}(?:"+re.escape(sep)+r"[0-9]{3})+(?:"+re.escape(dec)+r"[0-9]+)?(?:[eE][+-]?[0-9]+)?"
             if not re.fullmatch(expr,value):
                 return "","grouping_review"
             value=value.replace(sep,"")
-    if rule.get("decimal") == "," and "." not in value:
+    if rule.get("decimal") == ",":
+        if "." in value:
+            return "", "decimal_review"
         value = value.replace(",", ".")
     if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
         return "", "unparsed"
@@ -436,6 +451,27 @@ def run(source, rules, out):
             raise ValueError("Quality count mismatch")
     if recomputed or len(reread("exceptions.csv"))!=exceptions:
         raise ValueError("Check quality and exception records")
+    # Recount only saved cells. Separate numeric yield from subject or population counts.
+    by_measure=defaultdict(list)
+    for cell in ledger:
+        by_measure[cell["column"],cell["metric"],cell["target"]].append(cell)
+    details=[]
+    for (col,metric,unit),items in sorted(by_measure.items()):
+        blank=defaultdict(list)
+        numeric=[]
+        for cell in items:
+            rec=int(cell["record"])
+            if cell["normalized"]=="":
+                blank[cell["status"]].append(rec)
+            else:
+                numeric.append(rec)
+        if len(numeric)+sum(map(len,blank.values()))!=len(items):
+            raise ValueError("Incomplete metric reconciliation")
+        details.append(dict(column=col,metric=metric,unit=unit,total=len(items),numeric=len(numeric),
+                       without_value=len(items)-len(numeric),reasons=dict(blank),
+                       with_numeric_and_key_warning=[i for i in numeric if i in missing_fields or saved[i-1]["_duplicate_group"]]))
+    report["metric_balance"]=details
+    report["balance_scope"]="Before decisions, all source cells. Row indices are one-based, and are not participant counts."
     report["reread"]={"unchanged_records":len(saved),"fields_checked":len(ledger),"quality_groups":len(summaries)}
     report["table_sha256"]={n:hashlib.sha256((out/n).read_bytes()).hexdigest()
                        for n in ("cells.csv","cleaned.csv","quality.csv","exceptions.csv")}

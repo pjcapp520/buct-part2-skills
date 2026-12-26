@@ -5,43 +5,34 @@ description: 把跨表科研数据整理、统计、绘图和汇报串成可重�
 
 # 从数据库到报告的分阶段分析
 
-## 先读工单
+## 先确定要交什么
 
-读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
+读取 /input/case.json、task.md、附件原件和环境清单。按实际 output_contract 写下必填键、类型、路径和评价所需的证据。以下为工作命令，替换示例文件名和字段。先交付能核实的核心产物，再做增强检查。仅运行与工单有关的分支。
 
     S=/skills/weekly-skill
     mkdir -p /app/work /app/output
     cd /app/work
     python "$S/check_case.py" /input/case.json --plan worklist.json
 
-逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
+## 从数据源跑到可复查报告
 
-## 先核对数据来源，再决定如何分析
+列出每条问题、需要的列和交付物。SQLite 用 python "$S/source.py" --catalog input.sqlite schema.json 核对表、键和行数。读取数据字典，确认粒度、版本和缺失。若有同源快照，先用 source.py 双源比对，禁止重复拼接。按实际表名写只读参数化 SQL 和确定性排序，保存原查询与分析单位。
 
-SQLite 先执行 python "$S/source.py" --catalog input.sqlite schema.json。若同时有快照，先按列映射核对重复次数和缺失。分组统计和绘图使用 pipeline.py。无需分组的多变量分析使用 explore.py。工单要求复跑代码时，分组流程可用 --replay-pack 导出经验证的计划与代码。 参数、依赖、边界与最小示例见 [REFERENCE.md](REFERENCE.md)。
+    python "$S/study.py" plan.json run
 
-## 保持统计、图件与报告使用同一批记录
+多指标汇总、组别分布和可选独立比较在一个计划中完成。Python、pandas、NumPy、SciPy，出图另需 Matplotlib 和 Pillow。启用 pack_code，按需启用 plot_distributions。对照 import.json、membership.csv、summary.csv、study.json 和 report.md 解释纳入数与口径变化。任选一项从原表用独立 SQL 重算。用 run/code 及相同输入从空目录复跑，对照 verified.json。
 
-使用 Python 3.10+、NumPy、pandas、SciPy 1.11+、Matplotlib、Pillow，Excel 另需 openpyxl。先明确产物、输入版本、观测单位和排除口径。只读查询 SQLite 时保留完整 SQL、参数和稳定排序。若同时给出快照，先按参考文档比较行的多重集合，禁止重复拼接。
+单结局多表、关联和定制绘图用 python "$S/pipeline.py" plan.json run，再执行 python "$S/pipeline.py" --verify run plan.json。只做连续变量关联或回归时选 explore.py。连接前查重复键和未匹配项，记录前后行数。失败时保留上一个通过的产物，修复最早出错的步骤并重跑后续。报告逐项引用证据、样本、单位和限制。
 
-    python "$S/pipeline.py" plan.json run
-    python "$S/pipeline.py" --verify run plan.json
+最小计划使用有表头的 CSV，按字典替换列名。多指标参数详见 REFERENCE.md 第一节。
 
-1. 在 plan.json 填 file、numeric、group、value、design、plot、xlabel、ylabel 和适用的 x。逐步检查导入行数、连接基数、重复键及未匹配项。分析集按本次绘图所需字段取完整记录。若统计问题需要更宽的样本集，独立建表并清楚标注各分母。
-2. 需要连续变量相关性时，给 associations 列出预测量并在 numeric 声明。默认 Pearson，秩相关可设 association_method=spearman。不同变量缺失会改变配对数。线性散点可加 marginal_bins 生成分组边缘分布。该汇总只描述所选样本，不能单凭相关系数推断因果。
-3. 复核程序从 analysis.csv 独立重算 Pearson 系数，逐项核对相关样本行号，从 marks.csv 重数边缘分布。对照 statistics.json、contrasts.csv 和 report.md，抽取一个关键结论从原始表独立重算。确认结果连同代码可以从干净目录复现。出现不一致时先定位输入、计划、输出或选择口径的变化。
+    {"file":"data.csv","numeric":["m","v"],"group":"arm","units":{"m":"mg","v":"mL"},"pack_code":true}
 
-## 从原始数据复核最终报告
+## 写入工单要求的交付目录
 
-交付前带上实际 plan.json 执行 --verify。它重读数据和可选关联表，按原列和行号核对纳入值、排除理由、作图坐标、组计数及均值，同时核对比较方向和区间端点。失败时先定位最早差异，再在新目录重算后续产物。对分析结果的解释要写明单位、样本口径及限制。 遇到仅缺横坐标的记录，报告会对照仅要求结局和要求全部作图字段时的样本数和均值，以便判断排除对摘要的影响。
-
-## 交付前复核
-
-逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
+按工单的路径、语言和精度把实际文件放入 /app/output，用核实过的结果填写 draft.json。先记录关键数字或图件的来源和推导，再写结论、边界及未完成项。没有依据时说明缺口，不把示例值写进结果。
 
     python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
     python "$S/check_case.py" /input/case.json /app/output
 
-第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。
-
-需要把计算结果或文件记录填入结构化字段时，可用 --bindings 对照磁盘上的 JSON 值。复核时沿用同一份映射。详见参考文档的“让结果字段直接对应成品”。
+仅在检查通过后写 result.json，自动带上 case_id 及已存在的固定 path。两条命令都可加 --artifacts files.json 对照工作文件或 --bindings map.json 绑定实际 JSON 值。最后直接打开交付件与原始要求逐项复核。脚本只识别部分约束。缺工具或输入时保留已验证的产物，说明影响及下一步。详见 [REFERENCE.md](REFERENCE.md)。

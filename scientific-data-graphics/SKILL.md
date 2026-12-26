@@ -5,42 +5,34 @@ description: 将科研表格或 SQLite 查询变为可复算的分布图、散�
 
 # 从观测记录到可复核科研图
 
-## 先读工单
+## 先确定要交什么
 
-读取 /input/case.json、task.md 和实际附件。核对 /input 里的资源与环境清单，保留输入原件。以工单指定的语言、字段、文件名和工具限制为准。下列命令在独立工作目录运行，路径和列名按真实文件替换。先在工作目录准备产物，尽早把已经核实的必交文件复制到 /app/output，随后按需完善。
+读取 /input/case.json、task.md、附件原件和环境清单。按实际 output_contract 写下必填键、类型、路径和评价所需的证据。以下为工作命令，替换示例文件名和字段。先交付能核实的核心产物，再做增强检查。仅运行与工单有关的分支。
 
     S=/skills/weekly-skill
     mkdir -p /app/work /app/output
     cd /app/work
     python "$S/check_case.py" /input/case.json --plan worklist.json
 
-逐项查看 worklist.json 的输入摘要、缺失项和必填字段。文件缺失或版本冲突时标明受影响的结果，先做有依据的部分。已有清单请沿用或另取文件名。
+## 先选读者需要做的比较
 
-## 按比较目的选择主图和数据证据
+对照数据字典和实际表核实分组、单位、缺失码及重复含义。横轴时间有序才考虑连续趋势。分类分布用同一组序、原始点、中位数及四分位距。数值关系用散点图，避免用分类柱图替代。分指标量纲不同应各自标轴。有数据库时先用 source.py --catalog 查看字段，快照与数据库先核对再择一。
 
-展示多个连续量的关联时用 explore.py，设置 matrix_plot=true，在同一色标下同时标注系数和各格有效 n。只需一个关系时优先用原始点图。工单要求多幅图时保留一致的字段短名、单位和样本定义。 参数、依赖、边界与最小示例见 [REFERENCE.md](REFERENCE.md)。
+    python "$S/study.py" plan.json run
 
-## 按科研问题生成可复算图件
+Python、pandas、NumPy、SciPy、Matplotlib、Pillow 和覆盖全部字符的字体。多指标分布设置 plot_distributions=true，填写 units、labels、order 和实际栏宽 width_mm。对照 membership.csv、summary.csv 和 coordinates.csv 核对每个点的值、样本量与缺失，捕捉图中未表达的筛选。横线是四分位距，不能写成置信区间。
 
-用 Python 3.10+、Matplotlib 3.7+、NumPy、pandas、Pillow 和覆盖全部标签的字体，均值区间另需 SciPy。先记录数据出处、组别、单位、删失与缺失规则。plan.json 中的 file、numeric、group、value、xlabel、ylabel 对应真实文件和列名，散点与趋势另填 x。脚本默认输出 PDF、SVG 和 PNG。
+散点、时间、误差区间和分面图用 python "$S/plot.py" plan.json run。相关矩阵用 explore.py 和 matrix_plot=true。核实轴变换、分组颜色之外的区分、图例、单位和统计口径。打开 SVG、PDF 及实际尺寸 PNG，检查裁切、灰度、字体和长标签。提交源数据映射、脚本及图注，明确每个分面回答的问题，说明空值和离群点处理。
 
-    python "$S/plot.py" plan.json plot-out
+最小计划使用有表头的 CSV，按字典替换列名。多指标参数详见 REFERENCE.md 第一节。
 
-- 两个连续量用 scatter。重叠多或需核查边缘分布时，加入 "marginal_bins":12。主图保留原始坐标。顶部与右侧用统一分箱、颜色和线型显示各组频数。marginals.csv 的末箱包含上端点，逐组按轴求和应等于图中 n。该选项只适用线性数值散点。
-- 组间分布用 distribution 展示原始点与中位数、四分位距。独立样本均值可选 summary=mean_ci。重复测量两条件用 paired 加 design=paired、pair_id。趋势用 trend，核对时间间隔和缺测断点。超出支持范围时按相同证据规则另写绘图步骤。
-- 以目标栏宽实际查看 figure.png 及矢量稿。检查图例、刻度、遮挡、单位、字号和灰度区分度。按 marks.csv 回查两端极值和重叠点，对照 series.csv 与 plot-audit.json 验证样本量和区间。把 caption.txt 改成适合读者的独立图注，注明来源、组序、误差含义和省略项。
+    {"file":"data.csv","numeric":["m","v"],"group":"arm","units":{"m":"mg","v":"mL"},"plot_distributions":true}
 
-## 重叠数据另做共用刻度的分面图
+## 写入工单要求的交付目录
 
-当多个组在相同坐标上遮挡时，先保留合图，再在数值型线性散点配置中设置 "facet_by_group":true。程序另存 facets.pdf、facets.svg 和 facets.png。查看 plot-audit.json 的 checks.panels 和每组 source_indices，核对组名、点数及坐标轴上下界。未要求的附图可留在工作目录。
-
-## 交付前复核
-
-逐项对照原 output_contract，把已核实的产物用要求的文件名放在 /app/output。需交代码时附上本次使用的脚本、计划、依赖版本及重跑命令。用实际结果填写 draft.json，写明判断所用的来源位置、重算方法、限制和未完成项。仅在工单允许时添加额外字段。执行以下两步。
+按工单的路径、语言和精度把实际文件放入 /app/output，用核实过的结果填写 draft.json。先记录关键数字或图件的来源和推导，再写结论、边界及未完成项。没有依据时说明缺口，不把示例值写进结果。
 
     python "$S/check_case.py" /input/case.json /app/output --finalize draft.json
     python "$S/check_case.py" /input/case.json /app/output
 
-第一步只自动填入 case_id 和已存在且名称固定的必填 path，校验通过才替换 result.json。第二步从磁盘重读，检查常用必填字段、约束、路径和部分文件结构。报错时按字段位置修复并重跑，防止误交上次生成的结果。复杂 Schema、实际外观及科学含义还要对照原始材料核验。
-
-需要把计算结果或文件记录填入结构化字段时，可用 --bindings 对照磁盘上的 JSON 值。复核时沿用同一份映射。详见参考文档的“让结果字段直接对应成品”。
+仅在检查通过后写 result.json，自动带上 case_id 及已存在的固定 path。两条命令都可加 --artifacts files.json 对照工作文件或 --bindings map.json 绑定实际 JSON 值。最后直接打开交付件与原始要求逐项复核。脚本只识别部分约束。缺工具或输入时保留已验证的产物，说明影响及下一步。详见 [REFERENCE.md](REFERENCE.md)。

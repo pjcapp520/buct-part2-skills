@@ -6,6 +6,7 @@ import math
 import zlib
 import xml.etree.ElementTree as ET
 import tempfile
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -245,6 +246,48 @@ def bind_saved(result,bindings,fill=False):
     print("Reconciled",len(specs),"declared result values against",len(files),"saved files")
 
 
+def artifacts(manifest, out, publish):
+    """Map reviewed files to exact delivery names. A recheck never repairs changed files."""
+    rows=read_json(manifest)
+    if not isinstance(rows,list) or not rows:
+        raise ValueError("Give a nonempty array of from/to file mappings")
+    copies=[]
+    seen=set()
+    root=out.resolve()
+    def sha(path):
+        h=hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda:stream.read(1024*1024),b""):
+                h.update(block)
+        return h.hexdigest()
+    for row in rows:
+        source=(manifest.parent/row["from"]).resolve()
+        relative=Path(row["to"])
+        dest=(out/relative).resolve()
+        if (relative.is_absolute() or ".." in relative.parts or not dest.is_relative_to(root)
+            or dest==root or dest==root/"result.json" or dest in seen or source.is_relative_to(root)
+            or source.suffix.lower()!=dest.suffix.lower() or not source.is_file() or not source.stat().st_size):
+            raise ValueError(f"Use a distinct working file and a safe matching output name: {relative}")
+        if any(k in dest.parents or dest in k.parents for k in seen):
+            raise ValueError("Conflicting file and directory destinations")
+        seen.add(dest)
+        inspect_file(source)
+        expected=sha(source)
+        if dest.exists() and (not dest.is_file() or sha(dest)!=expected):
+            raise ValueError(f"Review stale output at {relative}. No existing file overwritten.")
+        if not publish and not dest.is_file():
+            raise ValueError(f"Missing delivery {relative}")
+        copies.append((source,dest,expected))
+    for source,dest,expected in copies:
+        if publish and not dest.exists():
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            with source.open("rb") as a, dest.open("xb") as b:
+                shutil.copyfileobj(a,b)
+        if sha(dest)!=expected:
+            raise ValueError(f"Delivery changed: {dest.name}")
+        print(dest.relative_to(root).as_posix(),expected)
+
+
 def finalize(case, out, draft, bindings=None):
     result=read_json(draft)
     if not isinstance(result,dict) or not case.get("output_contract"):
@@ -336,8 +379,13 @@ if __name__ == "__main__":
     parser.add_argument("--finalize",type=Path,metavar="DRAFT")
     parser.add_argument("--plan",type=Path,metavar="CHECKLIST")
     parser.add_argument("--bindings",type=Path,metavar="MAP")
+    parser.add_argument("--artifacts",type=Path,metavar="FILES")
     args = parser.parse_args()
     data = read_json(args.case)
+    if args.artifacts:
+        if not args.out or args.plan:
+            parser.error("Use --artifacts with an output directory")
+        artifacts(args.artifacts,args.out,bool(args.finalize))
     if args.bindings and (not args.out or args.plan):
         parser.error("Use --bindings with a result directory")
     if args.bindings:
